@@ -1,305 +1,124 @@
 package io.github.shmargus.gsrecomp;
 
 import android.content.Context;
-import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Point;
 import android.graphics.Rect;
-import android.graphics.RectF;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.InsetDrawable;
-import android.graphics.drawable.StateListDrawable;
-import android.view.Gravity;
-import android.view.MotionEvent;
+import android.util.SparseArray;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.function.Consumer;
 
-// One visited chamber in the chest or exit picker. Each destination is a button
-// over its chart position so touch, controller focus and accessibility agree.
+// One room's card in the Map's Treasure or Exits sheet (design §7): its one-line heading over the room's picture,
+// with each of the card's rows numbered or lettered at its spot. The sheet's kit rows below the card are what a
+// finger or the pad picks; the picture rings the pin of the row held or selected, and takes no touch of its own.
 final class ChamberPickerView extends LinearLayout {
-    private final Picture picture;
-    private final TextView heading, focus;
-    private View focusedPin, currentPin;
-    private final LinearLayout caption;
-    private final CompanionSkin skin;
-    private final String name;
-    private final boolean chests;
-    private final ArrayList<TextView> chestLabels = new ArrayList<>();
     private static final int WIDTH = 128, HEIGHT = 96;
+    private final Picture picture;
 
-    ChamberPickerView(Context context, CompanionSkin skin, short[] pictures, int index, String name, boolean chests) {
+    ChamberPickerView(Context context, CompanionSkin skin, short[] pictures, int index, String name, int size) {
         super(context);
-        this.skin = skin;
-        this.name = name;
-        this.chests = chests;
-        setGravity(Gravity.CENTER_VERTICAL);
-        int inset = CompanionSkin.dp(context, 8);
-        setPadding(inset, inset / 2, inset, inset / 2);
+        setOrientation(VERTICAL);
         int start = index * WIDTH * HEIGHT;
         Bitmap art = null;
-        if (pictures != null && start + WIDTH * HEIGHT <= pictures.length) {
+        if (pictures != null && index >= 0 && start + WIDTH * HEIGHT <= pictures.length) {
             short[] pixels = Arrays.copyOfRange(pictures, start, start + WIDTH * HEIGHT);
             art = Bitmap.createBitmap(CompanionSkin.colors(pixels), WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
         }
-        picture = new Picture(context, art);
-        addView(picture);
-        caption = new LinearLayout(context);
-        caption.setOrientation(VERTICAL);
-        caption.setPadding(inset, inset / 2, inset, inset / 2);
-        heading = skin.label(context, 16, false);
+        TextView heading = CompanionKit.text(skin, context, size, false, 0);
+        heading.setMaxLines(1);
+        heading.setPadding(2 * size, 2 * size, 2 * size, size);
         skin.text(heading, name, false);
-        caption.addView(heading);
-        // The rest of the row (the heading, the caption's padding, the space beside a short heading) picks the
-        // chamber's destination: its sole pin, the current one, else the first. The picture and pins keep their own.
-        setOnTouchListener((v, e) -> picture.forward(v, e,
-                currentPin != null ? currentPin : picture.getChildCount() > 0 ? picture.getChildAt(0) : null));
-        focus = skin.label(context, 16, false);
-        focus.setVisibility(GONE);
-        caption.addView(focus);
-        addView(caption);
-        // A second finger reaches the held row and cancels it, as everywhere on the panel.
-        for (ViewGroup group : new ViewGroup[]{this, picture, caption}) group.setMotionEventSplittingEnabled(false);
+        addView(heading, -1, -2);
+        picture = new Picture(context, skin, art, size);
+        picture.setContentDescription(name);
+        addView(picture, -1, -2);
     }
 
-    @Override protected void onMeasure(int w, int h) {
-        boolean narrow = MeasureSpec.getSize(w) < CompanionSkin.dp(getContext(), 340);
-        setOrientation(narrow ? VERTICAL : HORIZONTAL);
-        LayoutParams art = (LayoutParams) picture.getLayoutParams();
-        art.width = narrow ? LayoutParams.MATCH_PARENT : 0;
-        art.height = LayoutParams.WRAP_CONTENT;
-        art.weight = narrow ? 0 : 1;
-        LayoutParams label = (LayoutParams) caption.getLayoutParams();
-        label.width = narrow ? LayoutParams.MATCH_PARENT : 0;
-        label.height = LayoutParams.WRAP_CONTENT;
-        label.weight = narrow ? 0 : 1;
-        super.onMeasure(w, h);
+    // A row's spot on the picture with its tag (CompanionMapPanel.tagText); returns its pin's index here.
+    int addPin(int x, int y, int tag) {
+        picture.spots.add(new int[] {x, y, tag});
+        picture.invalidate();
+        return picture.spots.size() - 1;
     }
 
-    View addDestination(int x, int y, int pinTag, boolean current, String label, Consumer<View> bind) {
-        String destination = label;
-        int ink = current ? CompanionSkin.YELLOW : CompanionSkin.WHITE; // the route's current destination
-        // Chest names can include the reward. Keep them visible and selectable beside the numbered pins.
-        TextView chestLabel = chests ? skin.label(getContext(), 16, true) : null;
-        String said = current ? "→ " + label : label; // the current destination, as its yellow ink shows it
-        if (chestLabel != null) {
-            skin.text(chestLabel, destination, ink);
-            chestLabel.setContentDescription(said);
-            bind.accept(chestLabel); // the name beside the picture chooses as its pin does
-            caption.addView(chestLabel);
-            chestLabels.add(chestLabel);
-        }
-        Button button = new Button(getContext()) {
-            @Override public void setSelected(boolean selected) {
-                if (selected == isSelected()) return;
-                super.setSelected(selected);
-                if (chestLabel != null) {
-                    skin.text(chestLabel, destination, selected ? CompanionSkin.GOLDEN : ink);
-                    return;
-                }
-                if (current) skin.text(heading, selected ? name : name + "\n" + destination, false);
-                if (selected) {
-                    focusedPin = this;
-                    skin.text(focus, label, true);
-                    focus.setVisibility(VISIBLE);
-                } else if (focusedPin == this) {
-                    focusedPin = null;
-                    focus.setVisibility(GONE);
-                }
-            }
-        };
-        String tag = CompanionMapPanel.tagText(pinTag); // native's tag for this destination
-        button.setTextSize(14);
-        skin.text(button, tag, false);
-        if (current && !chests) skin.text(heading, name + "\n" + destination, false);
-        button.setContentDescription(name + ", " + said);
-        button.setFocusable(false);
-        button.setStateListAnimator(null);
-        button.setPadding(0, 0, 0, 0);
-        button.setMinWidth(0);
-        button.setMinHeight(0);
-        button.setGravity(Gravity.CENTER);
-        button.setTextColor(new ColorStateList(new int[][]{{android.R.attr.state_selected}, {}},
-                new int[]{0xff281b0c, 0xffffffff}));
-        StateListDrawable marker = new StateListDrawable();
-        marker.addState(new int[]{android.R.attr.state_selected}, badge(0xffffc650, 0xff402218));
-        marker.addState(new int[]{android.R.attr.state_pressed}, badge(0xff47788b, 0xffffffff));
-        marker.addState(new int[]{}, badge(0xff102632, current ? 0xffffbf47 : 0xff83d9f3));
-        button.setBackground(marker);
-        bind.accept(button);
-        if (current) currentPin = button;
-        button.setTag(new Point(x, y));
-        picture.addView(button);
-        return button;
+    // Rings pin `pin` (-1: none).
+    void ring(int pin) {
+        if (picture.ringed == pin) return;
+        picture.ringed = pin;
+        picture.invalidate();
     }
 
-    void revealDestination(View pin, CompanionScrollView scroll) { // its viewport: the rows above the cue band
-        post(() -> {
-            Rect bounds = new Rect();
-            if (getHeight() <= scroll.viewport()) {
-                getDrawingRect(bounds);
-            } else {
-                pin.getDrawingRect(bounds);
-                offsetDescendantRectToMyCoords(pin, bounds);
-                if (chests) {
-                    View label = chestLabels.get(picture.indexOfChild(pin));
-                    Rect text = new Rect();
-                    label.getDrawingRect(text);
-                    offsetDescendantRectToMyCoords(label, text);
-                    bounds.union(text);
-                    if (bounds.height() > scroll.viewport()) bounds.set(text);
-                }
-            }
-            requestRectangleOnScreen(bounds, true);
-        });
-    }
-
-    private InsetDrawable badge(int fill, int edge) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setCornerRadius(CompanionSkin.dp(getContext(), 5));
-        shape.setStroke(CompanionSkin.dp(getContext(), 2), edge);
-        shape.setColor(fill);
-        return new InsetDrawable(shape, CompanionSkin.dp(getContext(), 11));
-    }
-
-    private static final class Picture extends ViewGroup {
+    private static final class Picture extends View {
+        private final CompanionSkin skin;
         private final Bitmap art;
-        private final int hit;
+        private final int size;
         private final Paint paint = new Paint();
-        private final RectF bounds = new RectF();
+        private final Rect to = new Rect(), glyphTo = new Rect();
+        private final SparseArray<Bitmap> glyphs = new SparseArray<>();
+        final ArrayList<int[]> spots = new ArrayList<>();
+        int ringed = -1;
 
-        Picture(Context context, Bitmap art) {
+        Picture(Context context, CompanionSkin skin, Bitmap art, int size) {
             super(context);
+            this.skin = skin;
             this.art = art;
-            hit = CompanionSkin.dp(context, 48);
-            setBackgroundColor(0xff000000);
+            this.size = size;
             paint.setFilterBitmap(false);
         }
 
-        // A press anywhere on the picture, off every hit box, is its nearest pin's press.
-        @Override public boolean onTouchEvent(MotionEvent e) {
-            View nearest = null;
-            float best = Float.POSITIVE_INFINITY;
-            for (int i = 0; i < getChildCount(); ++i) {
-                View pin = getChildAt(i);
-                float distance = (float) Math.hypot(pinX(pin) - e.getX(), pinY(pin) - e.getY());
-                if (distance < best) {
-                    best = distance;
-                    nearest = pin;
-                }
-            }
-            return forward(this, e, nearest);
-        }
-
-        // Replays a press on `source` as the pin's own, so the pin's press rule decides: it is held
-        // while the finger stays on `source`, confirms on finger up there, and slides off or a
-        // second finger cancel it. The pin is chosen at finger down.
-        private View target;
-
-        boolean forward(View source, MotionEvent e, View pin) {
-            int action = e.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN) target = pin;
-            if (target == null) return action == MotionEvent.ACTION_DOWN && pin != null;
-            boolean on = CompanionTouch.stays(e, (x, y) -> CompanionTouch.inside(source, x, y));
-            int replay = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
-                    || action == MotionEvent.ACTION_UP ? action : MotionEvent.ACTION_CANCEL;
-            MotionEvent copy = MotionEvent.obtain(e.getDownTime(), e.getEventTime(), replay,
-                    on ? target.getWidth() / 2f : -1, on ? target.getHeight() / 2f : -1, e.getMetaState());
-            target.dispatchTouchEvent(copy);
-            copy.recycle();
-            if (replay == MotionEvent.ACTION_UP || replay == MotionEvent.ACTION_CANCEL) target = null;
-            return true;
-        }
+        // The picture at the largest whole scale the column's width takes.
+        private int zoom(int width) { return Math.max(1, width / WIDTH); }
 
         @Override protected void onMeasure(int w, int h) {
             int width = MeasureSpec.getSize(w);
-            int columns = Math.max(1, width / hit);
-            int rows = Math.max(3, (getChildCount() + columns - 1) / columns);
-            setMeasuredDimension(width, rows * hit);
-            int exact = MeasureSpec.makeMeasureSpec(hit, MeasureSpec.EXACTLY);
-            for (int i = 0; i < getChildCount(); ++i) getChildAt(i).measure(exact, exact);
-        }
-
-        private float pinX(View pin) {
-            return bounds.left + (((Point) pin.getTag()).x + .5f) * bounds.width() / WIDTH;
-        }
-
-        private float pinY(View pin) {
-            return bounds.top + (((Point) pin.getTag()).y + .5f) * bounds.height() / HEIGHT;
-        }
-
-        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-            int w = r - l, h = b - t;
-            float scale = Math.min((float) w / WIDTH, (float) h / HEIGHT);
-            float left = (w - WIDTH * scale) / 2, top = (h - HEIGHT * scale) / 2;
-            bounds.set(left, top, w - left, h - top);
-
-            // Place each hit box as close as possible to its pin in a free cell.
-            // Crowded pins stay individually tappable. A leader shows any offset.
-            int cols = Math.max(1, w / hit), rows = h / hit;
-            boolean[] used = new boolean[cols * rows];
-            for (int i = 0; i < getChildCount(); ++i) {
-                View pin = getChildAt(i);
-                int x = Math.round(pinX(pin)) - hit / 2, y = Math.round(pinY(pin)) - hit / 2;
-                double best = Double.POSITIVE_INFINITY;
-                int cell = 0, px = 0, py = 0;
-                for (int j = 0; j < used.length; ++j) {
-                    if (used[j]) continue;
-                    int col = j % cols, row = j / cols;
-                    int cx = Math.max(col * w / cols, Math.min(x, (col + 1) * w / cols - hit));
-                    int cy = Math.max(row * h / rows, Math.min(y, (row + 1) * h / rows - hit));
-                    double distance = Math.hypot(cx - x, cy - y);
-                    if (distance < best) {
-                        best = distance;
-                        cell = j;
-                        px = cx;
-                        py = cy;
-                    }
-                }
-                used[cell] = true;
-                pin.layout(px, py, px + hit, py + hit);
-            }
-            // Release the grid alignment wherever the exact chart position fits.
-            Rect target = new Rect(), other = new Rect();
-            for (int i = 0; i < getChildCount(); ++i) {
-                View pin = getChildAt(i);
-                int x = Math.max(0, Math.min(Math.round(pinX(pin)) - hit / 2, w - hit));
-                int y = Math.max(0, Math.min(Math.round(pinY(pin)) - hit / 2, h - hit));
-                target.set(x, y, x + hit, y + hit);
-                boolean fits = true;
-                for (int j = 0; j < getChildCount() && fits; ++j) {
-                    if (j == i) continue;
-                    getChildAt(j).getHitRect(other);
-                    fits = !Rect.intersects(target, other);
-                }
-                if (fits) pin.layout(target.left, target.top, target.right, target.bottom);
-            }
+            setMeasuredDimension(width, HEIGHT * zoom(width));
         }
 
         @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
+            int z = zoom(getWidth()), left = (getWidth() - WIDTH * z) / 2;
+            to.set(left, 0, left + WIDTH * z, HEIGHT * z);
+            paint.setColor(0xff000000);
+            canvas.drawRect(to, paint);
             paint.setColor(0xffffffff);
-            if (art != null) canvas.drawBitmap(art, null, bounds, paint);
-            int unit = CompanionSkin.dp(getContext(), 2);
-            for (int i = 0; i < getChildCount(); ++i) {
-                View pin = getChildAt(i);
-                float x = pinX(pin), y = pinY(pin);
-                float cx = pin.getLeft() + hit / 2f, cy = pin.getTop() + hit / 2f;
+            if (art != null) canvas.drawBitmap(art, null, to, paint);
+            int text = Math.max(1, size - 1);
+            for (int i = 0; i < spots.size(); i++) {
+                int[] spot = spots.get(i);
+                if (spot[0] < 0) continue; // a row the picture does not place: no pin
+                float x = left + (spot[0] + .5f) * z, y = (spot[1] + .5f) * z;
+                String tag = CompanionMapPanel.tagText(spot[2]);
+                float half = Math.max(5 * text, (skin.wordWidth(tag) * text) / 2f + 2 * text);
+                if (i == ringed) {
+                    paint.setColor(CompanionSkin.GOLD);
+                    canvas.drawCircle(x, y, half + 3 * text, paint);
+                }
                 paint.setColor(0xff102632);
-                paint.setStrokeWidth(3 * unit);
-                canvas.drawLine(x, y, cx, cy, paint);
-                canvas.drawCircle(x, y, 2 * unit, paint);
-                paint.setColor(0xff83d9f3);
-                paint.setStrokeWidth(unit);
-                canvas.drawLine(x, y, cx, cy, paint);
-                canvas.drawCircle(x, y, unit, paint);
+                canvas.drawCircle(x, y, half + text, paint);
+                paint.setColor(i == ringed ? 0xffffc650 : 0xff47788b);
+                canvas.drawCircle(x, y, half, paint);
+                paint.setColor(0xffffffff);
+                drawTag(canvas, tag, x, y + 4 * text, text);
+            }
+        }
+
+        // The tag in the game font, centred on x with its baseline at y.
+        private void drawTag(Canvas canvas, String tag, float x, float y, int scale) {
+            float left = x - skin.wordWidth(tag) * scale / 2f;
+            for (int i = 0; i < tag.length(); ++i) {
+                char code = tag.charAt(i);
+                Bitmap glyph = glyphs.get(code);
+                if (glyph == null) {
+                    glyph = skin.glyph(code, null);
+                    glyphs.put(code, glyph);
+                }
+                int l = Math.round(left);
+                glyphTo.set(l, Math.round(y) - 8 * scale, l + 8 * scale, Math.round(y));
+                canvas.drawBitmap(glyph, null, glyphTo, paint);
+                left += skin.wordWidth(Character.toString(code)) * scale;
             }
         }
     }

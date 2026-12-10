@@ -80,6 +80,46 @@ inline void chest_actors(gba::GbaBus& bus, unsigned field, unsigned, std::vector
         }
     }
 }
+// The rewards of `room` before it loads: its search events holding an item or coins under any entrance (as
+// `chest_actors` reads them live), each at the centre of each connected group of the sheet's id-plane tiles
+// carrying its event id (the low plane of section 0x2c, as the loader unpacks it; T2, C0097). One id can
+// mark tiles in two chambers (Mercury Lighthouse room 54, id 100 at x 136 and 1160): a site for each.
+inline void treasure_sites(const gba::GbaBus&, ChamberReader& reader, unsigned room, std::vector<TreasureSite>& out) {
+    std::vector<std::pair<unsigned, unsigned>> found; // flag, event id
+    for (unsigned entry = 0; entry < 8; ++entry)
+        if (!reader.search_events(room, entry, [&](const std::uint8_t* event) {
+                const unsigned kind = Chamber::word(event + 8) >> 20;
+                const std::pair hit{unsigned(Chamber::half(event + 6)), unsigned(event[4])};
+                if ((kind == 1 || kind == 2) && std::find(found.begin(), found.end(), hit) == found.end())
+                    found.push_back(hit);
+            })) break;
+    if (found.empty()) return;
+    constexpr unsigned cells = 128 * 128;
+    std::vector<std::uint8_t> ids;
+    const bool plane = reader.sheet_section(room, 0x2c, ids, 4 * cells) && ids.size() == 4 * cells;
+    for (const auto& [flag, id] : found) {
+        std::vector<bool> seen(plane ? cells : 0);
+        bool placed = false;
+        for (unsigned first = 0; plane && first < cells; ++first) {
+            if (ids[first] != id || seen[first]) continue;
+            long x = 0, z = 0;
+            int n = 0;
+            std::vector<unsigned> group{first};
+            seen[first] = true;
+            while (!group.empty()) {
+                const unsigned c = group.back();
+                group.pop_back();
+                ++n, x += c % 128 * 16 + 8, z += c / 128 * 16 + 8;
+                for (const unsigned next : {c - 1, c + 1, c - 128, c + 128})
+                    if (next < cells && (next % 128 == c % 128 || next / 128 == c / 128) && ids[next] == id && !seen[next])
+                        seen[next] = true, group.push_back(next);
+            }
+            out.push_back({flag, room, {int(x / n), int(z / n)}});
+            placed = true;
+        }
+        if (!placed) out.push_back({flag, room, {-1, -1}, plane});
+    }
+}
 inline const Game& profile() {
     // The town service module's shop table and slots, the field event slot and flag getter (facts F8;
     // ROM addresses mapped per revision). ChamberReader finds the module's exports and exit routine
@@ -91,7 +131,7 @@ inline const Game& profile() {
     static const Game game{240, 160, gs::ram(0x03001EBCu), 0x19E, 0x02000434u,
         gs::rom_version() == gs::RomVersion::Usa ? 0x99Bu : 0xBDFu, 0x0682,
         // No authored approach: the world search walks to Lunpa's and Goma's caves on the ground masks.
-        project, load, chest_actors, gs::rom(0x08320000u), DoorGrid::PackedHeight, services, {},
+        project, load, chest_actors, treasure_sites, gs::rom(0x08320000u), DoorGrid::PackedHeight, services, {},
         // Vault's gate: a scripted world event the world connections do not report (`Game::town_trigger`).
         {5848, 1596}, 20 << 16 | 1, []() -> gbarecomp::WorldMapSource& { static WorldMapSource source; source.keep_events(); return source; },
         {0xd4, changes},

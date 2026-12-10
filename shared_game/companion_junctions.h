@@ -48,10 +48,20 @@ struct RouteDestination {
     int junction = 0;
     int picture = -1;
     Point picture_pin{};
+    bool crossed = false; // an Exits row: its door is on the trail, or is the live room's entrance
 };
 
-// The one breadth-first search over the chamber graph, for every goal a chamber holds: junctions, chests and
-// unexplored doorways (`DungeonRoutes`), and the floors toward a destination (`DestinationRouter`). Each
+// How a Journal treasure is reached (`DestinationRouter::treasure_route`): through the place `via` (a
+// Destinations action) into any of `rooms` (none: its place is the end), else `reason`, the row's words why not
+// (neither: the world's places are not read yet).
+struct TreasureRoute {
+    int via = 0;
+    std::vector<unsigned> rooms;
+    std::string reason;
+};
+
+// The one breadth-first search over the chamber graph, for every goal a chamber holds: junctions and
+// doorways (`DungeonRoutes`), and the floors toward a destination (`DestinationRouter`). Each
 // `advance` steps through cached chambers and stops after the first one drawn. A search says which doors it
 // steps through (`edges`) and what each chamber it reaches gives; it marks `seen` itself: a trail search once
 // a chamber's way back checks out, a destination's on discovery, so its first door into a chamber stands.
@@ -74,7 +84,7 @@ struct ChamberGraph {
         frontier.push_back({to, from.distance + 1, from.through(room, d), {room, d.route, d.first_cell}});
     }
     // The doors of chamber `key` a search steps through and where each leads. With a trail (junctions,
-    // chests, unexplored doorways): its crossed doors the floor reaches, by the chamber map. Without (a
+    // exits): its crossed doors the floor reaches, by the chamber map. Without (a
     // destination): every door that alone carries its route, where its trigger leads.
     template<class Visit>
     static void edges(ChamberReader& reader, int key, const std::vector<Doorway>& doors, const DoorTrail* trail,
@@ -116,6 +126,8 @@ class DungeonRoutes {
         });
     }
 
+public:
+    // A chamber picture scaled into a w × h tile (the Exits and Treasure cards' 128 × 96), centred.
     struct Thumbnail {
         int w, h, width, height;
         Thumbnail(const MapImage& image, int w, int h) : w(w), h(h),
@@ -128,7 +140,7 @@ class DungeonRoutes {
         }
     };
 
-    void add_picture(const MapImage& image, const Thumbnail& tile) {
+    static void add_picture(std::vector<std::uint16_t>& pictures, const MapImage& image, const Thumbnail& tile) {
         const auto [w, h, width, height] = tile;
         auto start = pictures.size();
         pictures.resize(start + w * h, 0);
@@ -139,59 +151,35 @@ class DungeonRoutes {
         }
     }
 
-
-    void add_sightings(const ChamberPreview& chart, const DoorTrail& trail, const ChestCatalog& catalog,
-                       const ChamberGraph::Step& step, int junction) {
-        const unsigned room = unsigned(step.key) >> 16;
-        std::vector<ChartChest> spotted;
-        for (const auto& d : chart.doors) {
-            const int anchor = trail.number({room, d.route, d.first_cell});
-            for (const auto& mark : trail.chests(anchor)) {
-                const int id = catalog.number(mark.flag);
-                if (id && std::none_of(spotted.begin(), spotted.end(), [id](const auto& c) { return c.number == id; }))
-                    spotted.push_back({id, {mark.x * chart.image.width / 256, mark.y * chart.image.height / 256}});
-            }
-        }
-        add_chests(spotted, chart.image, step.key, step.distance, step.first, junction);
-    }
-
-public:
     std::vector<RouteDestination> choices;
     std::vector<std::uint16_t> pictures; // 128 × 96 per chamber with pins, 64 × 48 per junction row
 
-    void add_unexplored(const DoorTrail& trail, const std::vector<Doorway>& doors, const MapImage& image,
-                        int key, int distance, Threshold first, std::map<Threshold, int>& numbers, bool live = false) {
+    // The Exits rows of one chamber: every doorway, crossed or not (`crossed` marks it). The live room's by
+    // letter, those its floor does not reach too (their walk says so); another chamber's reached ones,
+    // unexplored first.
+    void add_exits(const DoorTrail& trail, const std::vector<Doorway>& doors, const MapImage& image,
+                   int key, int distance, Threshold first, std::map<Threshold, int>& numbers, bool live = false) {
         const unsigned room = unsigned(key) >> 16;
         const int junction = junction_number(room, doors, trail);
         const Thumbnail tile(image, 128, 96);
         const int picture = int(pictures.size()) / (tile.w * tile.h);
         const auto begin = choices.size();
-        for (std::size_t i = 0; i < doors.size(); ++i) {
-            const auto& d = doors[i];
-            Threshold target{room, d.route, d.first_cell};
-            // The live room's entrance is where the party came from, crossed or not (a load, a new game).
-            if (trail.contains(target) || (live && d.entrance) || d.unreached) continue;
-            const int number = numbers.try_emplace(target, int(numbers.size()) + 1).first->second;
-            if (!found.insert(number).second) continue;
-            // The final step crosses the chosen threshold itself.
-            choices.push_back({number, key, distance + 1, distance ? first : target,
-                               pin_ordinal(i, doors.size()), target, junction, picture, tile.project(image, d.pin)});
+        for (int pass = live ? 1 : 0; pass < 2; ++pass) {
+            for (std::size_t i = 0; i < doors.size(); ++i) {
+                const auto& d = doors[i];
+                Threshold target{room, d.route, d.first_cell};
+                // The live room's entrance is where the party came from, crossed or not (a load, a new game).
+                const bool crossed = trail.contains(target) || (live && d.entrance);
+                if (!live && (d.unreached || crossed != (pass == 1))) continue;
+                const int number = numbers.try_emplace(target, int(numbers.size()) + 1).first->second;
+                if (!found.insert(number).second) continue;
+                // The final step crosses the chosen threshold itself.
+                choices.push_back({number, key, distance + 1, distance ? first : target,
+                                   pin_ordinal(i, doors.size()), target, junction, picture, tile.project(image, d.pin),
+                                   crossed});
+            }
         }
-        if (choices.size() != begin) add_picture(image, tile);
-    }
-
-    void add_chests(const std::vector<ChartChest>& chests, const MapImage& image, int key,
-                    int distance, Threshold first, int junction) {
-        const Thumbnail tile(image, 128, 96);
-        const int picture = int(pictures.size()) / (tile.w * tile.h);
-        const auto begin = choices.size();
-        for (std::size_t i = 0; i < chests.size(); ++i) {
-            const auto& chest = chests[i];
-            if (!found.insert(chest.number).second) continue;
-            choices.push_back({chest.number, key, distance, first, pin_ordinal(i, chests.size()),
-                               {}, junction, picture, tile.project(image, chest.pin)});
-        }
-        if (choices.size() != begin) add_picture(image, tile);
+        if (choices.size() != begin) add_picture(pictures, image, tile);
     }
 
     bool searching(int goal = 0) const { return graph.searching() && !found.contains(goal); }
@@ -209,7 +197,7 @@ public:
 
     // Steps through cached chambers in one call; stops after the first chamber drawn.
     void advance(ChamberReader& reader, ChamberCache& cache, const DoorTrail& trail, RouteKind kind,
-                 const ChestCatalog& chests, std::map<Threshold, int>& door_numbers) {
+                 std::map<Threshold, int>& door_numbers) {
         graph.advance([&](const ChamberGraph::Step& step, bool& drew) -> const ChamberPreview* {
             if (graph.seen.contains(step.key)) return nullptr;
             return cache.draw(reader, drew, unsigned(step.key) >> 16, step.key & 0xffff);
@@ -226,12 +214,11 @@ public:
                 const bool live = std::any_of(chart.doors.begin(), chart.doors.end(), [&](const auto& d) {
                     return origin_doors.contains(trail.number({room, d.route, d.first_cell}));
                 });
-                if (!live && kind == RouteKind::Chest) add_sightings(chart, trail, chests, step, number);
                 if (!live && kind == RouteKind::Doorway)
-                    add_unexplored(trail, chart.doors, chart.image, step.key, step.distance, step.first, door_numbers);
+                    add_exits(trail, chart.doors, chart.image, step.key, step.distance, step.first, door_numbers);
             } else if (number && number != origin && found.insert(number).second) {
                 choices.push_back({number, step.key, step.distance, step.first});
-                add_picture(chart.image, {chart.image, 64, 48});
+                add_picture(pictures, chart.image, {chart.image, 64, 48});
             }
             exits(reader, trail, chart.doors, step);
         });

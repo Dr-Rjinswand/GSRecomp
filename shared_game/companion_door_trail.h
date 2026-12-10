@@ -1,7 +1,6 @@
 // The party carries the digest of its last marked doorway. The save's trail
-// file (engine gba/save_trail.h) and save states carry the crossed thresholds
-// and the chests seen there. Copies and branches share older marks without
-// changing each other's trail.
+// file (engine gba/save_trail.h) and save states carry the crossed thresholds.
+// Copies and branches share older marks without changing each other's trail.
 #pragma once
 #include "companion_door_reference.h"
 #include "gba_bus.h"
@@ -16,13 +15,6 @@ struct Threshold {
     unsigned room, route;
     int first_cell;
     auto operator<=>(const Threshold&) const = default;
-};
-
-// The flag is the cartridge pickup flag. Coordinates are fractions of the
-// observed chamber chart, used only for the destination thumbnail.
-struct ChestMark {
-    unsigned flag;
-    int x, y;
 };
 
 class DoorTrail {
@@ -42,9 +34,9 @@ class DoorTrail {
     Digest tip{}; // the record that the marks below end with
     // Discovery order gives each chamber a stable number across save/load.
     std::map<Threshold, int> crossed;
-    std::map<int, std::vector<ChestMark>> sightings;
     using Record = std::array<unsigned, 3>;
-    static constexpr unsigned chest_tag = 0x8000; // outside the cartridge room range
+    // Older trails also hold chest sightings, tagged outside the cartridge room range; they are skipped.
+    static constexpr unsigned chest_tag = 0x8000;
 
     static unsigned half(const std::uint8_t* p) { return p[0] | unsigned(p[1]) << 8; }
 
@@ -98,17 +90,11 @@ class DoorTrail {
         return records;
     }
 
-    // Older records are (room, route, cell). A tagged record instead holds
-    // (pickup flag, earlier doorway number, thumbnail position). Only a new
-    // threshold advances the doorway numbering used by junction routes.
+    // Records are (room, route, cell). A chest-tagged record (an older trail's sighting) is skipped. Only a
+    // new threshold advances the doorway numbering used by junction routes.
     void restore_record(Record record) {
         const auto [room, route, cell] = record;
-        if (room & chest_tag) {
-            if (route && route < unsigned(next_number()))
-                sightings[int(route)].push_back({room & ~chest_tag, int(cell & 255), int(cell >> 8)});
-        } else {
-            crossed.emplace(Threshold{room, route, int(cell)}, next_number());
-        }
+        if (!(room & chest_tag)) crossed.emplace(Threshold{room, route, int(cell)}, next_number());
     }
 
 public:
@@ -128,7 +114,6 @@ public:
         held = ref;
         tip = root;
         crossed.clear();
-        sightings.clear();
         const auto own = chain(bus, held.tip), apart = chain(bus, held.apart);
         if (!apart.empty()) tip = held.apart;
         else if (!own.empty()) tip = held.tip;
@@ -136,15 +121,8 @@ public:
         if (apart.empty() || own.empty()) return true;
         // Both trails are here. Add the later one's marks after the earlier.
         held = {tip, root};
-        std::vector<Threshold> doors; // numbered as they were on their own
-        for (const auto& [room, route, cell] : own) {
-            if (!(room & chest_tag)) {
-                doors.push_back({room, route, int(cell)});
-                mark(bus, doors.back());
-            } else if (route && route <= doors.size()) {
-                remember(bus, number(doors[route - 1]), {room & ~chest_tag, int(cell & 255), int(cell >> 8)});
-            }
-        }
+        for (const auto& [room, route, cell] : own)
+            if (!(room & chest_tag)) mark(bus, {room, route, int(cell)});
         write(bus);
         return true;
     }
@@ -152,22 +130,6 @@ public:
     void mark(gba::GbaBus& bus, Threshold door) {
         if (!crossed.emplace(door, next_number()).second) return;
         append(bus, {door.room, door.route, unsigned(door.first_cell)});
-    }
-
-    const std::vector<ChestMark>& chests(int anchor) const {
-        static const std::vector<ChestMark> empty;
-        const auto it = sightings.find(anchor);
-        return it == sightings.end() ? empty : it->second;
-    }
-
-    void remember(gba::GbaBus& bus, int anchor, ChestMark chest) {
-        if (anchor <= 0 || anchor > 0xffff || chest.flag >= 0x1000) return;
-        auto& marks = sightings[anchor];
-        for (const auto& mark : marks) if (mark.flag == chest.flag) return;
-        marks.push_back(chest);
-        // The cell packs each coordinate in one byte (restore_record).
-        const unsigned x = std::clamp(chest.x, 0, 255), y = std::clamp(chest.y, 0, 255);
-        append(bus, {chest_tag | chest.flag, unsigned(anchor), y * 256 + x});
     }
 };
 } // namespace gsr::companion_map

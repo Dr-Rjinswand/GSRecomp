@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace {
 jobjectArray strings(JNIEnv* env, jclass string_type, const std::vector<std::string>& values) {
@@ -206,7 +207,8 @@ void android_set_party_preview(int snapshot, int value, bool refused, const std:
 
 bool android_set_map_panel(const CompanionMapSnapshot& map, const std::uint16_t* pixels,
                            const std::vector<std::uint16_t>* pictures) {
-    return companion_call("setMapPanel", "(Ljava/lang/String;IIIIIII[S[I[I[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[I[Ljava/lang/String;[Ljava/lang/String;[I[S[II)V",
+    return companion_call("setMapPanel", "(Ljava/lang/String;IIIIIII[S[I[I[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[I[Ljava/lang/String;"
+                          "[Ljava/lang/String;[I[I[S[II[ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
         [&](JNIEnv* env, jobject activity, jmethodID method) {
             auto label = env->NewStringUTF(map.area.c_str());
             if (!label) return;
@@ -221,13 +223,29 @@ bool android_set_map_panel(const CompanionMapSnapshot& map, const std::uint16_t*
             auto keys = step ? integers(env, map.actions) : nullptr;
             auto choices = keys ? strings(env, type, map.action_labels) : nullptr;
             auto chambers = choices ? strings(env, type, map.chambers) : nullptr;
-            auto chamber_pins = chambers ? integers(env, map.chamber_pins) : nullptr;
-            auto tiles = chamber_pins && pictures ? colors(env, pictures->data(), pictures->size()) : nullptr;
+            auto rows = chambers ? integers(env, map.rows) : nullptr;
+            auto cards = rows ? integers(env, map.card_pictures) : nullptr;
+            auto tiles = cards && pictures ? colors(env, pictures->data(), pictures->size()) : nullptr;
             if (env->ExceptionCheck()) return;
-            auto walk = chamber_pins ? integers(env, map.walk) : nullptr;
-            if (walk) env->CallVoidMethod(activity, method, label, map.location, map.snapshot, map.x, map.y, map.facing,
+            auto walk = cards ? integers(env, map.walk) : nullptr;
+            using M = CompanionMapSnapshot;
+            std::vector<int> words(M::StatusWords);
+            words[M::AnswerOpening] = map.answer_opening;
+            words[M::AnswerRoute] = map.answer_route;
+            words[M::AnswerOutcome] = map.answer;
+            words[M::AnswerReason] = map.reason;
+            words[M::RouteState] = map.state;
+            words[M::RouteSet] = map.route_set;
+            words[M::Sheet] = map.sheet;
+            words[M::PadFreeKeys] = map.pad_free;
+            auto status = walk ? integers(env, words) : nullptr;
+            auto answer = status ? env->NewStringUTF(map.answer_text.c_str()) : nullptr;
+            auto title = answer ? env->NewStringUTF(map.sheet_title.c_str()) : nullptr;
+            auto note = title ? env->NewStringUTF(map.sheet_note.c_str()) : nullptr;
+            if (note) env->CallVoidMethod(activity, method, label, map.location, map.snapshot, map.x, map.y, map.facing,
                                               map.width, map.height, art, pins, tags, labels, caption, step, map.bearing, keys,
-                                              choices, chambers, chamber_pins, tiles, walk, map.stop);
+                                              choices, chambers, rows, cards, tiles, walk, map.stop, status, answer, title,
+                                              note);
         });
 }
 
@@ -273,7 +291,8 @@ namespace {
 // same SDL queue, even though Java calls into libmain and the game pumps
 // events in its own library. Other SDL_USEREVENT producers use code zero.
 // The Settings panel's controls share SettingsRequest.
-enum CompanionCommand { BattleRequest = 1, MapRequest, ViewChanged, PartyRequest, TownRequest, Showing, JournalRequest, SettingsRequest, ScreensChanged };
+enum CompanionCommand { BattleRequest = 1, MapRequest, ViewChanged, PartyRequest, TownRequest, Showing, JournalRequest, SettingsRequest, ScreensChanged,
+                       MapSound };
 
 void push_command(int command, jint value = 0) {
     SDL_Event event{};
@@ -289,9 +308,32 @@ Java_io_github_shmargus_gsrecomp_CompanionGame_companionShowing(JNIEnv*, jclass,
     push_command(Showing, word);
 }
 
+// A Map menu sound (CompanionSound). Each is its own event, so rapid pad moves are never folded into one request.
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_shmargus_gsrecomp_CompanionView_sound(JNIEnv*, jclass, jint kind) {
+    if (kind >= 0 && kind < kSounds) push_command(MapSound, kind);
+}
+
+namespace {
+std::mutex sound_mutex;
+std::vector<int> pending_sounds; // under sound_mutex: read by the pump, taken at the title's frame entry
+}
+
+std::vector<int> android_take_sounds() {
+    std::lock_guard<std::mutex> lock(sound_mutex);
+    return std::exchange(pending_sounds, {});
+}
+
 bool android_read_map_event(const SDL_Event& event) {
-    if (event.type != SDL_USEREVENT || event.user.code != Showing) return false;
-    showing.store(int(reinterpret_cast<std::intptr_t>(event.user.data1)), std::memory_order_relaxed);
+    if (event.type != SDL_USEREVENT) return false;
+    const int value = int(reinterpret_cast<std::intptr_t>(event.user.data1));
+    if (event.user.code == MapSound) {
+        std::lock_guard<std::mutex> lock(sound_mutex);
+        if (pending_sounds.size() < 16) pending_sounds.push_back(value); // a stalled game plays no backlog
+        return true;
+    }
+    if (event.user.code != Showing) return false;
+    showing.store(value, std::memory_order_relaxed);
     return true;
 }
 
@@ -306,6 +348,7 @@ Java_io_github_shmargus_gsrecomp_CompanionContract_values(JNIEnv* env, jclass) {
     using S = CompanionSetting;
     using B = CompanionBattleState;
     using P = CompanionPartyPanel;
+    using M = CompanionMapSnapshot;
     const std::vector<int> values = {
         R::Battle, R::Map, R::Party, R::Town, R::Journal, R::Settings,
         R::Aim, R::Accept, R::Tap, R::Back, R::Continue,
@@ -319,6 +362,17 @@ Java_io_github_shmargus_gsrecomp_CompanionContract_values(JNIEnv* env, jclass) {
         B::EnemyWords, B::HeroWords, B::RowWords,
         kChooseCompanionScreen, kCompanionMenuShowing, kRequestCompanion,
         CompanionMapSnapshot::LetterTag,
+        M::Close, M::Stop, M::Places, M::Treasure, M::Exits, M::ExitRow, M::Look, M::GoThere,
+        M::Started, M::Opened, M::Closed, M::Refused, M::Unroutable,
+        M::TreasureReason, M::NoDoorDestination, M::NoNextChart, M::WorldExit, M::RoutesPending,
+        M::RowCard, M::RowFlags, M::RowX, M::RowY, M::RowTag, M::RowFields,
+        M::RowRoutable, M::RowCurrent, M::RowCrossed, M::RowUnexplored, M::RowLook, M::RowJournal,
+        M::AnswerOpening, M::AnswerRoute, M::AnswerOutcome, M::AnswerReason, M::RouteState, M::RouteSet, M::Sheet,
+        M::PadFreeKeys, M::StatusWords, M::PadY, M::PadX, M::PadL2, M::PadR2,
+        M::RouteIdle, M::RouteReached, M::RouteWalk, M::RouteStuck, M::RouteFindingFloors, M::RouteFindingRoad,
+        M::RouteExplore, M::RouteArrived, M::RouteNoCrossedRoute, M::RouteNoLanding, M::RouteNoChart, M::RouteNoRoute,
+        M::RouteLeave,
+        kSoundMove, kSoundSelect, kSoundBack,
     };
     return integers(env, values);
 }
@@ -373,7 +427,7 @@ CompanionRequest android_take_request(CompanionRequest::Surface surface) {
 void android_set_host_input(bool owned) {
     static int told = -1;
     if (told == int(owned)) return;
-    if (owned) android_drop_companion_input();
+    if (owned) android_drop_companion_input(), companion_map_dismissed.store(true, std::memory_order_relaxed);
     if (companion_call("setHostOwnsInput", "(Z)V", [&](JNIEnv* env, jobject activity, jmethodID method) {
             env->CallVoidMethod(activity, method, static_cast<jboolean>(owned));
         }))

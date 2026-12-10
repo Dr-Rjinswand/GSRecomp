@@ -5,6 +5,9 @@
 #include "host_config_ui.h"
 #include "view_config.h"
 
+#include <SDL.h>
+
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <mutex>
@@ -74,7 +77,23 @@ int android_read_companion_event(const SDL_Event& event, bool quit_modal) {
     return android_read_view_event(event) ? kCompanionEventRead : 0;
 }
 
+// The Map's pad keys (Y, X, L2, R2) that no game button or hotkey binding in `settings` uses (design §5).
+static int free_map_keys(const gbarecomp::ConfigUiState& settings) {
+    static_assert(gbarecomp::kPadTriggerLeftValue == SDL_CONTROLLER_BUTTON_MAX);
+    using M = CompanionMapSnapshot;
+    const std::pair<int, int> keys[] = {{SDL_CONTROLLER_BUTTON_Y, M::PadY}, {SDL_CONTROLLER_BUTTON_X, M::PadX},
+                                        {gbarecomp::kPadTriggerLeft, M::PadL2}, {gbarecomp::kPadTriggerRight, M::PadR2}};
+    int free = 0;
+    for (const auto& [button, bit] : keys) {
+        bool bound = std::find(settings.hotkey_pad.begin(), settings.hotkey_pad.end(), button) != settings.hotkey_pad.end();
+        for (int i = 0; i < 10; ++i) bound = bound || settings.pad_bind[i] == button || settings.pad_bind_alt[i] == button;
+        if (!bound) free |= bit;
+    }
+    return free;
+}
+
 std::uint16_t android_pump_input(std::uint16_t keys, bool owned, bool load_slot, gbarecomp::ConfigUiState& settings) {
+    companion_pad_free.store(free_map_keys(settings), std::memory_order_relaxed);
     if (owned) android_drop_companion_input();
     android_set_host_input(owned);
     if (load_slot) android_drop_companion_input(); // made in the game being replaced

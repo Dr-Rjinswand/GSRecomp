@@ -89,9 +89,10 @@ inline void take_request() {
     }
 }
 
-// Called with each Map sample of an attached view, after take_request, with the sample's Chests only.
-inline bool publish(bool located, int location, std::span<const companion_map::RouteDestination> destinations,
-                    const companion_map::RouteDestination& selected, bool open_map, bool chests) {
+// Called with each Map sample of an attached view, after take_request, with every treasure's route
+// (`DestinationRouter::routes_to_treasure`), the treasure goal (0: none) and the sample's Chests only.
+inline bool publish(bool located, int location, std::span<const companion_map::TreasureRoute> routes, int chosen,
+                    bool open_map, bool chests) {
     auto& published = companion_journal::published();
     const auto& last = published.last;
     const unsigned view = android_companion_view();
@@ -102,7 +103,7 @@ inline bool publish(bool located, int location, std::span<const companion_map::R
     if (gbarecomp::game_option_get(djinn_tracker::kShowAllKey, 0)) next.flags |= kCompanionJournalShowAll;
     if (chests) next.flags |= kCompanionJournalChestsOnly;
     djinn_page(next);
-    companion_treasure::page(next, located, location, destinations, selected, chests);
+    companion_treasure::page(next, located, location, routes, chosen, chests);
     std::string chests_only = gbarecomp::ui_text("Chests only###ChestsOnly");
     next.chests_only = chests_only.substr(0, chests_only.find("###"));
     // A new id comes with a new view or a toggled setting, never with rows, found Djinn or a loaded state.

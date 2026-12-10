@@ -7,51 +7,92 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.drawable.BitmapDrawable;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.util.Log;
 import android.util.SparseArray;
-import android.util.TypedValue;
-import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 
-// The Map on the lower screen. One caption line holds the place, the route step with its
-// bearing, and Party, Journal and Settings. Below it the room or world chart is drawn whole
-// to cover its slot, still, with the party marker over it. The hint, the actions, the pin
-// legend, the pickers and the world zoom sit in a column beside the chart.
+// The Map on the lower screen (local/android/phase2.1/design.md §2-§10). The caption holds the place, or `< Back`
+// while an overlay is open, and the tabs. Below it the room or world chart covers its 5/8 slot, still, with the
+// party marker, pins and route over it. The side column holds the route card over the fixed Places, Treasure, Exits
+// and End route buttons and the chart controls (Live), or an open sheet's list, or the Look column.
+// Native owns the overlays: the snapshot's open sheet, and a negative location for a Look. The panel keeps the last
+// sheet used, the request in flight, the pad's selection and the notices. While an overlay is open the Map has the pad.
 final class CompanionMapPanel extends LinearLayout {
     // The side column's share of the pane, the same in every room and on the world chart so the
-    // buttons stay put: room for the longest action label, Change destination, on one line.
+    // buttons stay put.
     private static final int COLUMN_SHARE_NUMERATOR = 3, COLUMN_SHARE_DENOMINATOR = 8; // was 72 game pixels at the column's text scale, and the chart as wide as its art
     private static final int MAX_ZOOM = 8;
 
-    // The activity keeps the world chart's zoom step and centre, in chart pixels, across display changes.
+    // The activity keeps the charts' zoom step and centre, in chart pixels, across display changes. The world
+    // chart's are kept for the session, across picks, world loads and town visits (N9); a room's reset on entry.
     static final class Viewport {
         int zoom; // 0 until the chart is placed, which then picks the world chart's default
         float centerX = -1, centerY = -1;
         int location;
+        private int worldZoom;
+        private float worldX = -1, worldY = -1;
 
         void enter(int key) {
             if (location == key) return;
+            if (world(location)) {
+                worldZoom = zoom;
+                worldX = centerX;
+                worldY = centerY;
+            }
             location = key;
-            zoom = 0;
-            centerX = centerY = -1;
+            if (world(key)) {
+                zoom = worldZoom;
+                centerX = worldX;
+                centerY = worldY;
+            } else {
+                zoom = 0;
+                centerX = centerY = -1;
+            }
         }
+
+        static boolean world(int key) { return key >= 0 && (key >>> 16) == 2; }
     }
 
-    // The native CompanionMapSnapshot: the area, its chart and the party marker, the pins and their
-    // labels, the hint, the route step and its bearing, the actions (a picker sends Back followed by
-    // its rows), chamber pickers and the remaining walk with the point where the current leg ends.
+    // The native CompanionMapSnapshot (android_companion.h): the area, its chart and the party marker, the pins
+    // and their labels, the route card (hint, step, bearing, state), the open sheet's rows and cards, the remaining
+    // walk with the point where the current leg ends, and the answer to the last Map request.
     static final class Snapshot {
+        // Map request actions (CompanionMapSnapshot::MapAction): 0 closes every overlay; CLOSE the top one; STOP
+        // ends the route; PLACES, TREASURE, EXITS open that sheet; LOOK | n opens Look beyond Exits row n (its
+        // action EXIT_ROW - n); a door pin's route on a Look chart looks one room further; GO_THERE routes to the
+        // live room's doorway that began the Look chain.
+        static final int CLOSE = -3, STOP = -4, PLACES = 3 << 16, TREASURE = -5, EXITS = -6, EXIT_ROW = -6, LOOK = 8 << 16,
+                GO_THERE = 9 << 16;
+        // The answer's outcome and reason (CompanionMapSnapshot::Outcome, Reason).
+        static final int NO_ANSWER = 0, STARTED = 1, OPENED = 2, CLOSED = 3, REFUSED = 4, UNROUTABLE = 5;
+        static final int NO_REASON = 0, TREASURE_REASON = 1, NO_DOOR_DESTINATION = 2, NO_NEXT_CHART = 3, WORLD_EXIT = 4,
+                ROUTES_PENDING = 5;
+        // `rows`: ROW_FIELDS ints per row (card, flags, picture x, y, tag) and the flags.
+        static final int ROW_CARD = 0, ROW_FLAGS = 1, ROW_X = 2, ROW_Y = 3, ROW_TAG = 4, ROW_FIELDS = 5;
+        static final int ROW_ROUTABLE = 1, ROW_CURRENT = 2, ROW_CROSSED = 4, ROW_UNEXPLORED = 8, ROW_LOOK = 16,
+                ROW_JOURNAL = 32;
+        // The `status` words native packs (CompanionMapSnapshot::StatusWord) and the free pad keys' bits.
+        static final int ANSWER_OPENING = 0, ANSWER_ROUTE = 1, ANSWER_OUTCOME = 2, ANSWER_REASON = 3, ROUTE_STATE = 4,
+                ROUTE_SET = 5, SHEET = 6, PAD_FREE_KEYS = 7, STATUS_WORDS = 8;
+        static final int PAD_Y = 1, PAD_X = 2, PAD_L2 = 4, PAD_R2 = 8;
+        // The route card's state (DestinationRouter::Progress::State).
+        static final int IDLE = 0, REACHED = 1, WALK = 2, STUCK = 3, FINDING_FLOORS = 4, FINDING_ROAD = 5, EXPLORE = 6,
+                ARRIVED = 7, NO_CROSSED_ROUTE = 8, NO_LANDING = 9, NO_CHART = 10, NO_ROUTE = 11, LEAVE = 12;
+
         final String area;
         final int location, x, y, facing;
         final Bitmap art;
@@ -59,15 +100,19 @@ final class CompanionMapPanel extends LinearLayout {
         final String[] pinLabels;
         final String hint, step;
         final int bearing;
-        final int[] actions;
-        final String[] labels, chambers;
-        final int[] destinations, walk;
+        final int[] actions; // the open sheet's rows' actions
+        final String[] labels, chambers; // the rows' labels; the cards' headings
+        final int[] rows, cardPictures, walk;
         final int stop; // the walk point the end dot marks; -1 for the last
         final short[] pictures;
+        final int answerOpening, answerRoute, answer, reason, state, sheet, padFree;
+        final boolean routeSet, treasureRoute; // a goal; a treasure's (its taking ends it: "Taken")
+        final String answerText, sheetTitle, sheetNote;
 
         Snapshot(String area, int location, Bitmap art, int x, int y, int facing, int[] pins, int[] pinTags, String[] pinLabels,
                  String hint, String step, int bearing, int[] actions, String[] labels, String[] chambers,
-                 int[] destinations, short[] pictures, int[] walk, int stop) {
+                 int[] rows, int[] cardPictures, short[] pictures, int[] walk, int stop, int[] status, String answerText,
+                 String sheetTitle, String sheetNote) {
             this.area = area;
             this.location = location;
             this.art = art;
@@ -83,24 +128,40 @@ final class CompanionMapPanel extends LinearLayout {
             this.actions = actions;
             this.labels = labels;
             this.chambers = chambers;
-            this.destinations = destinations;
+            this.rows = rows;
+            this.cardPictures = cardPictures;
             this.pictures = pictures;
             this.walk = walk;
             this.stop = stop;
+            answerOpening = status[ANSWER_OPENING];
+            answerRoute = status[ANSWER_ROUTE];
+            answer = status[ANSWER_OUTCOME];
+            reason = status[ANSWER_REASON];
+            state = status[ROUTE_STATE];
+            routeSet = status[ROUTE_SET] != 0;
+            treasureRoute = status[ROUTE_SET] == 2;
+            sheet = status[SHEET];
+            padFree = status[PAD_FREE_KEYS];
+            this.answerText = answerText;
+            this.sheetTitle = sheetTitle;
+            this.sheetNote = sheetNote;
         }
 
         static final Snapshot NONE = new Snapshot("", 0, null, -1, -1, -1, new int[0], new int[0], new String[0], "", "", -1,
-                new int[0], new String[0], new String[0], new int[0], null, new int[0], -1);
+                new int[0], new String[0], new String[0], new int[0], new int[0], null, new int[0], -1,
+                new int[STATUS_WORDS], "", "", "");
     }
 
     private static final int CHEST = 0, ENTRANCE = 2, CROSSED = 3, CROSSED_ENTRANCE = 4, WORLD_ENTRANCE = 5;
     private static final int GUIDE_PIN = 8, CHEST_BEARING = 16, GUIDED_EXIT = 32, PIN_KIND_MASK = GUIDE_PIN - 1;
-    private static final int PIN_FIELDS = 5;
     static final int LETTER_TAG = 1 << 16; // CompanionMapSnapshot::LetterTag
-    private static final int CURRENT_DESTINATION = 1, CHEST_DESTINATION = 2;
     private static final int ARRIVED = 8;
-    private static final int OPEN_JUNCTIONS = -2, CLOSE_JUNCTIONS = -3, OPEN_CHESTS = -5, OPEN_UNEXPLORED = -6,
-            OPEN_SERVICES = 3 << 16;
+    // The sheets in L1/R1 order.
+    private static final int[] SHEETS = {Snapshot.PLACES, Snapshot.TREASURE, Snapshot.EXITS};
+    // A request's answer waits this long; a notice and a taken treasure's card show this long; the dots step.
+    private static final long ANSWER_MS = 1000, NOTICE_MS = 3000, TAKEN_MS = 3000, DOTS_MS = 400;
+    // The Look column's two buttons as pad items after the chart's door pins.
+    private static final int LOOK_LIVE = -2, LOOK_GO = -3;
 
     private final CompanionSkin skin;
     private final Viewport viewport;
@@ -112,38 +173,106 @@ final class CompanionMapPanel extends LinearLayout {
     private String area = "";
     private int location;
     private Bitmap image;
+    private Bitmap lastArt; // the last chart shown, and its key: a fade in that room shows it dimmed (§9)
+    private int lastArtKey;
     private int markerX = -1, markerY = -1, markerFacing;
     private int[] pins = {}, pinTags = {};
     private String[] pinLabels = {};
     private Snapshot menu = Snapshot.NONE;
     private int doorCount, guidePin = -1;
 
-    // Pad browsing (R3) and the rows it moves over.
-    private boolean padBrowsing;
-    private int selectedChoice = -1, currentDestination = -1, axisDirection;
-    private final ArrayList<View> pickerChoices = new ArrayList<>();
-    private final ArrayList<View> legendRows = new ArrayList<>();
-    private int[] shownActions = {}, shownDestinations = {};
-    private String[] shownLabels = {}, shownChambers = {}, shownPins = {};
-    private int[] shownMarkers = {};
-    private short[] shownPictures;
-    private boolean shownPreview, shownWorld;
+    // Set by CompanionView: CompanionGame releases the directions the game holds as pad focus starts; the World
+    // Map's "Treasure in other places" row turns to the Journal's Treasure page.
+    Runnable focusStarted, toJournal;
 
-    private TextView place, step, hint;
-    private Mark bearing;
+    // A Map request in flight: the snapshot it named and its route, until native answers both or ANSWER_MS pass.
+    private static final class Pending {
+        final int seen, route, pin;
+        final String label; // a route's target, which the card shows while it is sought; null for other requests
+        final boolean opens; // a sheet or a Look: the pad's focus starts at once
+
+        Pending(int seen, int route, String label, int pin, boolean opens) {
+            this.seen = seen;
+            this.route = route;
+            this.label = label;
+            this.pin = pin;
+            this.opens = opens;
+        }
+    }
+
+    private Pending pending;
+    private int lastSheet = Snapshot.PLACES; // Y opens it
+    private boolean focus; // the Map has the pad (design §5)
+    // The overlays were closed by leaving the Map, a battle or host input, and native has yet to agree: Live shows,
+    // and each new snapshot that still has one is asked again to close (`dismissAsked`: the last it named).
+    private boolean dismissed;
+    private int dismissAsked;
+    private int heldPin = -1, padPin = -1; // the chart pin under a finger or a held row, and the pad's: ringed, named
+    private int selected = -1, selectedCell; // the pad's row (Sheet) or item (Look), and the row's cell (1: Look)
+    private int sheetSelected = -1, sheetCell; // the sheet's row and cell under a Look
+    private int heldRow = -1; // a row under a finger: the rows wait for it
+    private boolean rowsWaiting;
+    private final ArrayList<String> lookDoors = new ArrayList<>(); // the doorway letters of the Look chain
+    private int failureNoticed = -1; // the failure state whose notice was given
+    private boolean routeWas, treasureWas, endAsked;
+    private String goalWas = "", taken;
+    private long takenUntil;
+    private int axisDirection;
+    private float panX, panY; // the right stick
+    private long zoomedAt;
+    private int zoomedStep, triggerHeld; // the last zoom's step; the trigger axis held (-1 L2, 1 R2, 0 none)
+
+    private LinearLayout caption, liveColumn, overlayColumn, card, controls, lookButtons;
+    private TextView place, back, goal, state, notice, veil, heading, sub, empty, strip;
+    private TextView places, treasure, exits, end, centre, zoomOut, zoomIn, liveMap, goThere;
+    private Sign sign;
     private Chart chart;
     private CompanionScrollView scroll;
-    private LinearLayout caption, list, zoomRow, routeLine;
+    private LinearLayout list;
     private int captionFit = -1; // the caption's fit (logged when it changes): button side and place lines
-    private int stepLines = 1, stepTall; // the route step's lines and their height, kept while a row is held
-    private String stepFit; // the route step they were counted for
-    private TextView live;
-    private Mark locate, zoomOut, zoomIn;
-    private boolean pressing; // a row is held: its name stands on the caption line
-    private static final int HELD_NONE = 0, HELD_ACTION = 1, HELD_CHOICE = 2, HELD_PIN = 3;
-    private int heldRole, heldId;
-    private String heldLabel;
-    private boolean rowsHeld; // a rebuild waits for the held row's finger, while that row stays in the snapshot
+    // The rows shown: each row's main cell and Look cell (null: none), its card picture and pin there.
+    private final ArrayList<View> rowCells = new ArrayList<>(), lookCells = new ArrayList<>();
+    private final ArrayList<ChamberPickerView> rowCards = new ArrayList<>();
+    private final ArrayList<Integer> rowCardPins = new ArrayList<>();
+    private int[] shownActions, shownRows, shownPictureIndex;
+    private String[] shownLabels, shownChambers;
+    private short[] shownPictures;
+    private int shownSheet;
+    private boolean busyShown;
+
+    private final Runnable answerTimeout = () -> {
+        if (pending == null) return;
+        pending = null;
+        notice(word("The map changed. Tap again."));
+        updateFocus();
+        render();
+    };
+    private final Runnable hideNotice = () -> { if (notice != null) notice.setVisibility(GONE); };
+    private final Runnable dots = new Runnable() {
+        @Override public void run() {
+            if (!busyShown || !isShown()) {
+                busyShown = false;
+                return;
+            }
+            render();
+            postDelayed(this, DOTS_MS);
+        }
+    };
+    // A held stick or hat direction repeats as a held D-pad key does (§5).
+    private final Runnable stickRepeat = new Runnable() {
+        @Override public void run() {
+            if (!focus || axisDirection == 0 || !isShown()) return;
+            move(Integer.signum(axisDirection), Math.abs(axisDirection) == 2);
+            postDelayed(this, ViewConfiguration.getKeyRepeatDelay());
+        }
+    };
+    private final Runnable panTick = new Runnable() {
+        @Override public void run() {
+            if (!focus || chart == null || panX == 0 && panY == 0) return;
+            chart.panBy(panX * 6 * scale, panY * 6 * scale);
+            postDelayed(this, 16);
+        }
+    };
 
     CompanionMapPanel(Context context, CompanionSkin skin, Viewport viewport, CompanionKit.Tabs tabs) {
         super(context);
@@ -153,10 +282,6 @@ final class CompanionMapPanel extends LinearLayout {
         setOrientation(VERTICAL);
         setMotionEventSplittingEnabled(false);
         setBackgroundColor(skin.palette[7]);
-    }
-
-    static boolean isPicker(int[] actions) {
-        return actions.length > 0 && actions[0] == CLOSE_JUNCTIONS;
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -174,11 +299,12 @@ final class CompanionMapPanel extends LinearLayout {
 
     // The place's whole name, as Journal's caption: the buttons' side padding steps down the kit's clear ladder (6, 5
     // per text pixel keep text off the frame's bevel) until the place fits its column on one line; a longer name then
-    // takes two lines at the same size, broken at a word, and the caption keeps room for the step line under them so a
-    // held row's name still moves nothing. The text and the touch height stay.
+    // takes two lines at the same size, broken at a word. The text and the touch height stay, and the tabs keep their
+    // natural width: the goal is in the route card, so no name or goal moves them (X3).
     // Two lines step the padding again from 6, so they keep the widest padding whose column holds both lines and
     // every word (a word never breaks inside). On a pane too narrow for that (below about 260 px with Town) the last
-    // step takes the lines the name needs, so no word is hidden.
+    // step takes the lines the name needs, so no word is hidden. `< Back` stands over the place while an overlay is
+    // open, so the caption keeps its height in every state.
     private void fitCaption(int width) {
         if (caption == null) return;
         int[] sides = Arrays.copyOf(CompanionKit.clear(small), 4); // was sides(small), 3: no 5, a long name fell to 4
@@ -204,29 +330,7 @@ final class CompanionMapPanel extends LinearLayout {
         if (place.getMaxLines() != lines) place.setMaxLines(lines);
         int any = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
         place.measure(MeasureSpec.makeMeasureSpec(Math.max(0, column), MeasureSpec.EXACTLY), any); // its lines there
-        // The route step breaks at a word as the place does, at its width beside the arrow; a held row's name keeps
-        // those lines, so a press moves nothing.
-        int stepWidth = Math.max(0, column - (bearing.getVisibility() == GONE ? 0 : 9 * scale));
-        if (!pressing) {
-            stepFit = menu.step;
-            stepLines = menu.step.isEmpty() ? 1
-                    : layout(step, Math.max(1, stepWidth - step.getPaddingLeft() - step.getPaddingRight())).getLineCount();
-        }
-        if (!pressing || stepLines == 1) {
-            if (step.getMinLines() != stepLines || step.getMaxLines() != stepLines) step.setLines(stepLines);
-        } else if (step.getMinHeight() != stepTall || step.getMaxHeight() != stepTall) {
-            step.setHeight(stepTall); // a shorter held name's empty line is the system font's, taller than the game's
-        }
-        int route = 9 * scale;
-        if (stepLines > 1) {
-            step.measure(MeasureSpec.makeMeasureSpec(stepWidth, MeasureSpec.EXACTLY), any);
-            if (!pressing) stepTall = step.getMeasuredHeight();
-            route = Math.max(route, stepTall);
-        }
-        // The route line under the place is its arrow's height, as a line of the game font (an empty step measures
-        // taller), or the step's lines when it wraps, and a scale above and below keeps the top line off the panel's
-        // edge; one line on a low-density pane can need more than the base too.
-        int tall = Math.max(base, place.getMeasuredHeight() + route + 2 * scale);
+        int tall = Math.max(base, place.getMeasuredHeight() + 2 * scale);
         if (caption.getMinimumHeight() != tall) caption.setMinimumHeight(tall);
         int fit = (tabs.townOpen() ? 1000 : 0) + Math.min(lines, 99) * 10 + i;
         if (fit != captionFit) {
@@ -259,70 +363,98 @@ final class CompanionMapPanel extends LinearLayout {
         Context c = getContext();
         small = CompanionKit.small(scale);
         touch = CompanionKit.touch(c, scale);
-        shownActions = new int[0];
-        shownPins = new String[0];
-        shownMarkers = new int[0];
-        pickerChoices.clear();
-        legendRows.clear();
+        shownActions = null;
+        rowCells.clear();
+        lookCells.clear();
+        rowCards.clear();
+        rowCardPins.clear();
+        int columnWidth = paneWidth * COLUMN_SHARE_NUMERATOR / COLUMN_SHARE_DENOMINATOR;
 
+        // The caption: the place, or `< Back` over it while an overlay is open (the battle panel's corner Back).
         caption = line();
         caption.setGravity(Gravity.CENTER_VERTICAL);
-        caption.setMinimumHeight(Math.max(touch, 18 * scale)); // place and step, so a held row's name never moves the rest
+        caption.setMinimumHeight(Math.max(touch, 18 * scale));
         caption.setPadding(4 * scale, 0, 0, 0);
         addView(caption, -1, -2);
-        // The place over the route step, so neither squeezes the other beside the buttons.
-        LinearLayout names = column();
-        names.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout names = new FrameLayout(c);
         caption.addView(names, new LayoutParams(0, -2, 1));
         place = text(false, scale);
         place.setAccessibilityHeading(true);
         place.setMaxLines(1); // fitCaption gives a name too long for one line two, at the same size
         place.setPadding(0, 0, 4 * scale, 0); // the title's inset (the caption's left) before the first button
-        names.addView(place, -1, -2);
-        routeLine = line();
-        routeLine.setGravity(Gravity.CENTER_VERTICAL);
-        names.addView(routeLine, -1, -2);
-        bearing = new Mark(c, Mark.ARROW);
-        routeLine.addView(bearing, new LayoutParams(9 * scale, 9 * scale));
-        step = text(false, scale);
-        step.setPadding(scale, 0, 2 * scale, 0);
-        step.setMaxLines(1); // fitCaption gives a step too long for one line the lines it needs
-        routeLine.addView(step, new LayoutParams(0, -2, 1));
+        names.addView(place, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+        back = text(true, small);
+        back.setMinWidth(0); // the Button style's 88dp floor (C0050)
+        back.setMinimumWidth(0);
+        say(back, skin.back, false);
+        back.setContentDescription(skin.back);
+        CompanionTouch.hostPress(back, () -> overlayOpen() ? snapshot() : 0, null, this::closeTop, null);
+        names.addView(back, new FrameLayout.LayoutParams(-2, touch, Gravity.START | Gravity.CENTER_VERTICAL));
         tabs.add(caption, CompanionView.Tab.Map, skin, () -> text(true, small), touch, () -> 1, scale); // Tabs.add clears the 88dp floor
 
+        // The body: the chart and the side column, under the host-input veil; a notice over the chart's foot.
+        FrameLayout bodyFrame = new FrameLayout(c);
+        addView(bodyFrame, new LayoutParams(-1, 0, 1));
         LinearLayout body = line();
-        addView(body, new LayoutParams(-1, 0, 1));
+        bodyFrame.addView(body, -1, -1);
         chart = new Chart(c);
         body.addView(chart, new LayoutParams(0, -1, 1));
         LinearLayout side = column();
         side.setPadding(scale, 0, scale, 2 * scale); // was 2 * scale at the sides: Change destination needs the width
-        body.addView(side, new LayoutParams(paneWidth * COLUMN_SHARE_NUMERATOR / COLUMN_SHARE_DENOMINATOR, -1));
-        hint = text(false, small);
-        hint.setPadding(2 * scale, 2 * scale, 2 * scale, 2 * scale);
-        side.addView(hint, -1, -2);
-        scroll = new CompanionScrollView(c); // was ScrollView: the legend ends on a whole row, a cue below
-        scroll.setFocusable(false);
-        scroll.rows(skin, scale);
-        side.addView(scroll, new LayoutParams(-1, 0, 1));
-        list = column();
-        scroll.addView(list, -1, -2);
-        zoomRow = line();
-        side.addView(zoomRow, -1, -2);
-        live = text(true, small);
-        live.setMinHeight(touch);
-        say(live, skin.liveMap, false);
-        live.setContentDescription(skin.liveMap);
-        CompanionTouch.hostPress(live, CompanionMapPanel::snapshot, seen -> held(skin.liveMap, HELD_NONE, 0), seen -> {
-            release();
-            returnToParty(seen);
-        }, this::release);
-        zoomRow.addView(live, new LayoutParams(0, touch, 1));
-        locate = control(Mark.RING, skin.centerOnParty, () -> {
+        body.addView(side, new LayoutParams(columnWidth, -1));
+
+        veil = text(false, small);
+        veil.setGravity(Gravity.CENTER);
+        veil.setBackgroundColor(0x99000000 | (skin.palette[3] & 0xffffff));
+        say(veil, word("The game's menu has the controls"), false);
+        veil.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) notice(word("The game's menu has the controls"));
+            return true;
+        });
+        veil.setVisibility(GONE);
+        bodyFrame.addView(veil, -1, -1);
+        // A framed message box across the chart's foot, two lines at most; a tap passes through it.
+        notice = text(false, small);
+        notice.setBackground(skin.frame(c, false));
+        notice.setGravity(Gravity.CENTER);
+        notice.setPadding(6 * small, 4 * small, 6 * small, 4 * small);
+        notice.setMaxLines(2);
+        notice.setVisibility(GONE);
+        FrameLayout.LayoutParams foot = new FrameLayout.LayoutParams(paneWidth - columnWidth - 4 * scale, -2,
+                Gravity.BOTTOM | Gravity.START);
+        foot.setMargins(2 * scale, 0, 2 * scale, 2 * scale);
+        bodyFrame.addView(notice, foot);
+
+        // Live: the route card, then the fixed buttons and the chart controls anchored to the column's foot (§2).
+        liveColumn = column();
+        side.addView(liveColumn, new LayoutParams(-1, -1));
+        card = column();
+        card.setPadding(2 * scale, 2 * scale, 2 * scale, 2 * scale);
+        liveColumn.addView(card, new LayoutParams(-1, 0, 1));
+        goal = text(false, small);
+        goal.setMaxLines(2);
+        card.addView(goal, -1, -2);
+        LinearLayout stateLine = line();
+        card.addView(stateLine, -1, -2);
+        sign = new Sign(c);
+        LayoutParams signSize = new LayoutParams(10 * small, 10 * small);
+        signSize.gravity = Gravity.TOP;
+        stateLine.addView(sign, signSize);
+        state = text(false, small);
+        state.setMaxLines(6);
+        stateLine.addView(state, new LayoutParams(0, -2, 1));
+        places = button(liveColumn, word("Places"), seen -> openSheet(seen, Snapshot.PLACES));
+        treasure = button(liveColumn, skin.treasure, seen -> openSheet(seen, Snapshot.TREASURE));
+        exits = button(liveColumn, word("Exits"), seen -> openSheet(seen, Snapshot.EXITS));
+        end = button(liveColumn, word("End route"), this::endRoute);
+        controls = line();
+        liveColumn.addView(controls, new LayoutParams(-1, touch));
+        centre = control(word("Centre"), skin.centerOnParty, () -> {
             centerOnParty();
             chart.place();
         });
-        zoomOut = control(Mark.MINUS, skin.zoomOut, () -> chart.zoomTo(viewport.zoom - 1, chart.getWidth() / 2f, chart.getHeight() / 2f));
-        zoomIn = control(Mark.PLUS, skin.zoomIn, () -> {
+        zoomOut = control("-", skin.zoomOut, () -> chart.zoomTo(viewport.zoom - 1, chart.getWidth() / 2f, chart.getHeight() / 2f));
+        zoomIn = control("+", skin.zoomIn, () -> {
             boolean first = viewport.zoom == 1;
             chart.zoomTo(viewport.zoom + 1, chart.getWidth() / 2f, chart.getHeight() / 2f);
             if (first && hasPartyMarker()) { // the first step in centres on the party, after the zoom has moved the centre
@@ -330,121 +462,106 @@ final class CompanionMapPanel extends LinearLayout {
                 chart.place();
             }
         });
-        render(true);
+
+        // An overlay: its one-line heading, the sheet's list (or the Look's room), the Look's buttons, the key strip.
+        overlayColumn = column();
+        overlayColumn.setVisibility(GONE);
+        side.addView(overlayColumn, new LayoutParams(-1, -1));
+        heading = text(false, small);
+        heading.setMaxLines(2); // a long title keeps its count; no ellipsis (a game-font span measures replaced characters)
+        heading.setAccessibilityHeading(true);
+        heading.setPadding(2 * scale, scale, 2 * scale, scale);
+        overlayColumn.addView(heading, -1, -2);
+        FrameLayout listArea = new FrameLayout(c);
+        overlayColumn.addView(listArea, new LayoutParams(-1, 0, 1));
+        scroll = new CompanionScrollView(c);
+        scroll.setFocusable(false);
+        scroll.rows(skin, scale);
+        listArea.addView(scroll, -1, -1);
+        list = column();
+        scroll.addView(list, -1, -2);
+        empty = text(false, small);
+        empty.setGravity(Gravity.CENTER);
+        listArea.addView(empty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        sub = text(false, small);
+        sub.setPadding(2 * scale, scale, 2 * scale, scale);
+        listArea.addView(sub, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        lookButtons = column();
+        overlayColumn.addView(lookButtons, -1, -2);
+        liveMap = button(lookButtons, skin.liveMap, this::closeAll);
+        goThere = button(lookButtons, word("Go there"), this::goThere);
+        strip = text(false, small);
+        strip.setMaxLines(1);
+        strip.setGravity(Gravity.CENTER);
+        say(strip, word("A Go  B Back  X End"), false);
+        overlayColumn.addView(strip, -1, -2);
+        render();
     }
 
-    private Mark control(int kind, String description, Runnable action) {
-        Mark button = new Mark(getContext(), kind);
-        button.setBackground(skin.new Cell(8 * small, true));
-        button.setContentDescription(description);
-        CompanionTouch.hostPress(button, () -> 1, null, seen -> action.run(), null);
-        // Three in a row: narrower than the touch size only when the column is.
-        int size = Math.min(touch, (paneWidth * COLUMN_SHARE_NUMERATOR / COLUMN_SHARE_DENOMINATOR - 2 * scale) / 3);
-        zoomRow.addView(button, new LayoutParams(size, touch));
+    // A fixed column button at the kit's touch height; a press names the snapshot at finger-down (C0037).
+    private TextView button(LinearLayout column, String label, IntConsumer up) {
+        TextView button = text(true, small);
+        say(button, label, false);
+        button.setContentDescription(label);
+        CompanionTouch.hostPress(button, () -> CompanionKit.free() == 0 ? 0 : snapshot(), null, up, null);
+        LayoutParams at = new LayoutParams(-1, touch);
+        at.topMargin = scale;
+        column.addView(button, at);
         return button;
     }
 
-    private LinearLayout line() {
-        LinearLayout view = new LinearLayout(getContext());
-        view.setBaselineAligned(false);
-        view.setMotionEventSplittingEnabled(false);
-        return view;
+    // A chart control in the controls row: Centre, - or +. Its slot stays when it does not apply (§2).
+    private TextView control(String label, String description, Runnable action) {
+        TextView button = text(true, small);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(2 * small, 0, 2 * small, 0);
+        say(button, label, false);
+        button.setContentDescription(description);
+        CompanionTouch.hostPress(button, CompanionKit::free, null, seen -> action.run(), null);
+        controls.addView(button, new LayoutParams(0, touch, label.length() > 1 ? 2 : 1));
+        return button;
     }
 
-    private LinearLayout column() {
-        LinearLayout view = line();
-        view.setOrientation(VERTICAL);
-        return view;
-    }
+    private LinearLayout line() { return CompanionKit.line(getContext()); }
 
-    private TextView text(boolean control, int size) {
-        TextView view = skin.label(getContext(), 8, control);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, 8 * size);
-        if (control) {
-            view.setBackground(skin.new Cell(8 * size, true)); // framed, as the battle panel's cells
-            view.setPadding(6 * size, 2 * size, 6 * size, 2 * size);
-            view.setMinHeight(touch);
-        }
-        return view;
-    }
+    private LinearLayout column() { return CompanionKit.column(getContext()); }
+
+    private TextView text(boolean control, int size) { return CompanionKit.text(skin, getContext(), size, control, touch); }
 
     // The game font only: a done mark becomes ink, and an ellipsis three stops.
     private void say(TextView view, String value, boolean selected) {
         skin.row(view, value.replace("…", "..."), selected);
     }
 
+    private static String word(String english) { return CompanionGame.translate(english); }
+
     private static int snapshot() { return CompanionView.mapSnapshot; }
 
-    private void request(int seen, int route) {
-        clearSelection();
-        CompanionView.requestMap(seen, location, route);
+    private boolean free(int key) { return (menu.padFree & key) != 0; }
+
+    // A sheet open (also under a Look) or a Look, unless dismissed, or a target picked from it is in flight (the
+    // card shows it sought and the game has the pad; a refusal brings the overlay back, §6).
+    private boolean overlayOpen() {
+        return !dismissed && (pending == null || pending.label == null) && (menu.sheet != 0 || looking());
     }
 
-    // A held row names itself on the caption line, whose height stays put, until it is released or confirmed.
-    private void held(String label, int role, int id) {
-        pressing = true;
-        heldLabel = label;
-        heldRole = role;
-        heldId = id;
-        bearing.setVisibility(GONE);
-        routeLine.setVisibility(VISIBLE);
-        step.setContentDescription(null); // the held label names itself; release() restores the route's
-        say(step, label, true);
+    private boolean looking() { return location < 0 && image != null; }
+
+    private boolean world() {
+        int key = location < 0 ? ~location : location;
+        return (key >>> 16) == 2 && image != null;
     }
 
-    private void release() {
-        pressing = false;
-        heldRole = HELD_NONE;
-        showStep();
-        if (rowsHeld) post(() -> render(false));
-    }
-
-    // Whether the held row is still in this snapshot, with the same name and action.
-    private boolean heldStays() {
-        boolean choosing = choosing();
-        switch (heldRole) {
-        case HELD_ACTION: case HELD_CHOICE:
-            for (int i = 0; i < menu.actions.length; ++i) {
-                if (heldRole == HELD_ACTION ? i > 0 && choosing : i == 0 || !choosing) continue;
-                if (menu.actions[i] == heldId && menu.labels[i].equals(heldLabel)) return true;
-            }
+    private static boolean failure(int state) {
+        switch (state) {
+        case Snapshot.STUCK: case Snapshot.EXPLORE: case Snapshot.NO_CROSSED_ROUTE: case Snapshot.NO_LANDING:
+        case Snapshot.NO_CHART: case Snapshot.NO_ROUTE: case Snapshot.LEAVE:
+            return true;
+        default:
             return false;
-        case HELD_PIN:
-            for (int i = 0; !choosing && i < pinLabels.length; ++i)
-                if (pins[4 * i + 3] == heldId && legendLabel(i).equals(heldLabel)) return true;
-            return false;
-        default: return false;
         }
     }
-
-    // Pad input acts on rows that match the snapshot: a waiting rebuild runs first.
-    private void flushRows() {
-        if (!rowsHeld) return;
-        pressing = false;
-        render(false); // cancels the held press
-    }
-
-    // A crossed entrance reads as done (yellow ink), as the chart's tick shows it.
-    private String legendLabel(int index) {
-        String tag = pinTag(index);
-        String label = tag.isEmpty() ? pinLabels[index] : tag + ". " + pinLabels[index];
-        return (kind(index) & PIN_KIND_MASK) == CROSSED_ENTRANCE ? CompanionSkin.DONE + label : label;
-    }
-
-    private void showStep() {
-        if (pressing) return;
-        say(step, menu.step, true); // the route, in the cursor's gold
-        if (!menu.step.equals(stepFit) || step.getMaxLines() != stepLines) requestLayout(); // fitCaption counts its lines
-        routeLine.setVisibility(menu.step.isEmpty() ? GONE : VISIBLE);
-        bearing.setVisibility(!menu.step.isEmpty() && menu.bearing >= 0 ? VISIBLE : GONE);
-        bearing.point(menu.bearing);
-        // A screen reader hears the drawn mark as the glyph it replaces.
-        step.setContentDescription(menu.step.isEmpty() ? null : menu.bearing == ARRIVED ? CompanionSkin.DONE + menu.step
-                : menu.bearing >= 0 && menu.bearing < SAID_BEARINGS.length ? SAID_BEARINGS[menu.bearing] + menu.step : null);
-    }
-
-    // Eighths of a turn clockwise from east, as native CompanionMapSnapshot::bearing counts them.
-    private static final String[] SAID_BEARINGS = {"→ ", "↘ ", "↓ ", "↙ ", "← ", "↖ ", "↑ ", "↗ "};
 
     void show(Snapshot next) {
         int key = next.location, x = next.x, y = next.y;
@@ -452,13 +569,14 @@ final class CompanionMapPanel extends LinearLayout {
         boolean changedRoom = key != location;
         boolean resized = art == null || image == null || art.getWidth() != image.getWidth() || art.getHeight() != image.getHeight();
         boolean moved = !changedRoom && x >= 0 && (x != markerX || y != markerY);
-        boolean wasSelecting = padBrowsing;
-        boolean wasChoosing = choosing();
-        if (changedRoom || art == null) clearSelection();
         if (!next.area.equals(area)) requestLayout(); // the caption refits the new place in onMeasure
         area = next.area;
         location = key;
         image = art;
+        if (art != null) {
+            lastArt = art;
+            lastArtKey = key;
+        }
         markerX = x;
         markerY = y;
         markerFacing = next.facing;
@@ -468,393 +586,710 @@ final class CompanionMapPanel extends LinearLayout {
         int doors = 0;
         while (doors < pinLabels.length && (kind(doors) & PIN_KIND_MASK) != CHEST) ++doors;
         doorCount = doors;
+        Snapshot was = menu;
         menu = next;
-        if (!choosing() && selectedChoice >= doorCount) clearSelection();
-        if (changedRoom && isPreview() && wasSelecting) {
-            padBrowsing = true;
-            if (doorCount > 0) {
-                selectedChoice = 0;
-                chart.revealAfterPlace = 0; // once the new preview is laid out
+        if (changedRoom) heldPin = padPin = -1;
+        if (next.sheet != 0) lastSheet = next.sheet;
+        if (!looking() && (pending == null || !pending.opens)) lookDoors.clear();
+        if (next.sheet == 0) shownSheet = 0;
+        boolean wasLooking = was.location < 0 && was.art != null;
+        if (looking() && (!wasLooking || changedRoom)) {
+            // A Look opens on its first item; Back to the sheet finds the row it was opened from.
+            if (!wasLooking) {
+                sheetSelected = selected;
+                sheetCell = selectedCell;
             }
+            selected = 0;
+        } else if (wasLooking && !looking() && next.sheet != 0 && was.sheet == next.sheet) {
+            selected = sheetSelected;
+            selectedCell = sheetCell;
+        } else if (was.sheet != next.sheet || looking() != wasLooking) selected = -1;
+        if (dismissed && next.sheet == 0 && !looking()) dismissed = false;
+        else if (dismissed && snapshot() != 0 && snapshot() != dismissAsked) {
+            dismissAsked = snapshot();
+            CompanionView.requestMap(dismissAsked, location, 0);
         }
-        if (wasChoosing && !choosing()) clearSelection();
+        answer(next);
+        // A failure's text shows once as a notice when the route first fails (§6).
+        if (failure(next.state) && !next.step.isEmpty()) {
+            if (failureNoticed != next.state && !next.hint.isEmpty()) notice(next.hint);
+            failureNoticed = next.state;
+        } else failureNoticed = -1;
+        // A treasure route that ends of itself in its place: its treasure was taken (§6).
+        if (routeWas && !next.routeSet && treasureWas && !endAsked && !changedRoom && pending == null) {
+            taken = word("Taken:") + " " + goalWas;
+            takenUntil = SystemClock.uptimeMillis() + TAKEN_MS;
+            postDelayed(this::render, TAKEN_MS + 10);
+        }
+        if (next.routeSet && !next.step.isEmpty()) goalWas = next.step;
+        if (!next.routeSet) endAsked = false;
+        routeWas = next.routeSet;
+        treasureWas = next.treasureRoute;
+        updateFocus();
         if (scale == 0) return;
-        render(changedRoom);
+        render();
         if (resized || changedRoom) chart.requestLayout();
         else if (moved) chart.follow();
         else chart.invalidate();
     }
 
-    // Fills the caption and the column from the last snapshot. Rows are rebuilt only when they change.
-    private void render(boolean changedRoom) {
-        if (scale == 0) return;
-        say(place, area, false);
-        showStep();
-        showHint();
-
-        boolean preview = isPreview(), world = world();
-        int[] destinations = menu.destinations;
-        boolean rows = rowsHeld || changedRoom || !Arrays.equals(menu.actions, shownActions) || !Arrays.equals(menu.labels, shownLabels) ||
-                !Arrays.equals(menu.chambers, shownChambers) || !Arrays.equals(destinations, shownDestinations) ||
-                menu.pictures != shownPictures || preview != shownPreview;
-        // Pins come and go on the world chart as the party walks: only the legend is rebuilt then, so a
-        // held action button stays under its finger. A pin's action and kind count, not just its name.
-        boolean legend = !Arrays.equals(pinLabels, shownPins) || !Arrays.equals(pins, shownMarkers);
-        if ((rows || legend && heldRole == HELD_PIN) && pressing && !changedRoom && heldStays()) {
-            // Rebuilding would cancel a press whose row is still there: it waits for the finger.
-            rowsHeld = true;
-            rows = legend = false;
-        }
-        if (!rows && legend) {
-            shownPins = pinLabels;
-            shownMarkers = pins;
-            if (!choosing()) {
-                for (View row : legendRows) list.removeView(row);
-                legendRows.clear();
-                buildLegend();
-            }
-        }
-        if (rows) {
-            rowsHeld = false;
-            int focused = choosing() && padBrowsing && selectedChoice >= 0 && selectedChoice + 1 < shownActions.length
-                    ? shownActions[selectedChoice + 1] : 0;
-            boolean wasChoosing = isPicker(shownActions);
-            int wasCurrent = currentDestination;
-            shownActions = menu.actions;
-            shownLabels = menu.labels;
-            shownChambers = menu.chambers;
-            shownDestinations = destinations;
-            shownPictures = menu.pictures;
-            shownPins = pinLabels;
-            shownMarkers = pins;
-            shownPreview = preview;
-            buildRows();
-            // Only a picker that stays open keeps its scroll; a closed one leaves End route at the top.
-            if (!wasChoosing || !choosing() || changedRoom) scroll.scrollTo(0, 0);
-            if (choosing() && padBrowsing) {
-                selectedChoice = -1;
-                for (int i = 1; i < menu.actions.length; ++i)
-                    if (menu.actions[i] == focused) selectedChoice = i - 1;
-                // A focus that survives appended results keeps the scroll; a new one is brought into view.
-                if (selectedChoice >= 0 && wasChoosing && !changedRoom) updateSelection();
-                else if (choiceCount() > 0) selectChoice(selectedChoice >= 0 ? selectedChoice : Math.max(0, currentDestination));
-            } else if (choosing() && currentDestination >= 0 && (!wasChoosing || changedRoom || wasCurrent < 0)) {
-                // When the picker opens or its current destination first appears; later results keep the scroll.
-                revealChoice(currentDestination);
-            }
-            // A route's guided pin is not scrolled to in the legend: End route, its first action, would
-            // scroll out under the caption whenever the list overflows (T9.c7, five legend rows and Center).
-            // The chart marks the guided pin; the pad still reveals any row it focuses.
-        }
-        guidePin = guidedPin();
-        updateSelection();
-        live.setVisibility(preview ? VISIBLE : GONE);
-        for (View button : new View[]{zoomOut, zoomIn}) button.setVisibility(world && !preview ? VISIBLE : GONE);
-        if (world != shownWorld) {
-            shownWorld = world;
-            chart.requestLayout();
-        }
-        updateButtons();
-    }
-
-    private void showHint() {
-        String value = menu.hint;
-        hint.setVisibility(value.isEmpty() ? GONE : VISIBLE);
-        if (!value.isEmpty()) say(hint, value, false);
-    }
-
-    private void buildRows() {
-        list.removeAllViews();
-        pickerChoices.clear();
-        legendRows.clear();
-        currentDestination = -1;
-        int[] actions = menu.actions;
-        boolean choosing = choosing();
-        // Actions: every button, or a picker's Back.
-        for (int i = 0; i < actions.length && (i == 0 || !choosing); ++i) {
-            final int id = actions[i];
-            final String label = menu.labels[i];
-            TextView button = text(true, small);
-            button.setTag(id);
-            button.setContentDescription(label);
-            CompanionTouch.hostPress(button, CompanionMapPanel::snapshot, seen -> held(label, HELD_ACTION, id), seen -> {
-                release();
-                request(seen, id);
-            }, this::release);
-            list.addView(button, -1, -2);
-        }
-        if (choosing) {
-            ChamberPickerView chamber = null;
-            for (int i = 1; i < actions.length; ++i) {
-                final int id = actions[i];
-                final String label = menu.labels[i];
-                View row;
-                if (menu.destinations.length > 0) {
-                    int offset = (i - 1) * PIN_FIELDS;
-                    int picture = menu.destinations[offset];
-                    int flags = menu.destinations[offset + 4];
-                    if (chamber == null || picture != menu.destinations[offset - PIN_FIELDS]) {
-                        chamber = new ChamberPickerView(getContext(), skin, menu.pictures, picture, menu.chambers[picture],
-                                (flags & CHEST_DESTINATION) != 0);
-                        list.addView(chamber, -1, -2);
-                    }
-                    boolean current = (flags & CURRENT_DESTINATION) != 0;
-                    if (current) currentDestination = i - 1;
-                    // The chest name beside the picture and its pin both take the press rule.
-                    row = chamber.addDestination(menu.destinations[offset + 1], menu.destinations[offset + 2],
-                            menu.destinations[offset + 3], current, label, v -> choice(v, label, id));
-                } else {
-                    TextView choice = text(true, small);
-                    say(choice, label, false);
-                    choice.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                    final int w = 64, h = 48, start = (i - 1) * w * h;
-                    if (menu.pictures != null && start + w * h <= menu.pictures.length) {
-                        short[] tile = Arrays.copyOfRange(menu.pictures, start, start + w * h);
-                        Bitmap bitmap = Bitmap.createBitmap(CompanionSkin.colors(tile), w, h, Bitmap.Config.ARGB_8888);
-                        BitmapDrawable picture = new BitmapDrawable(getResources(), bitmap);
-                        picture.setFilterBitmap(false);
-                        picture.setBounds(0, 0, w * small, h * small);
-                        choice.setCompoundDrawables(null, picture, null, null);
-                        choice.setGravity(Gravity.CENTER);
-                    }
-                    if (label.startsWith(CompanionSkin.DONE)) currentDestination = i - 1;
-                    list.addView(choice, -1, -2);
-                    choice(choice, label, id);
-                    row = choice;
-                }
-                pickerChoices.add(row);
-            }
+    // The answer to the request in flight, once native names its snapshot and route (§6).
+    private void answer(Snapshot next) {
+        Pending asked = pending;
+        if (asked == null || next.answer == Snapshot.NO_ANSWER || next.answerOpening != asked.seen
+                || next.answerRoute != asked.route)
             return;
-        }
-        buildLegend();
-    }
-
-    private void buildLegend() {
-        // The pin legend: each doorway, entrance and chest on the chart. A list below a gap, not
-        // framed as the actions are: a row is framed only while held or chosen, within its own bounds.
-        for (int i = 0; i < pinLabels.length; ++i) {
-            final int index = i;
-            final String label = legendLabel(index);
-            final int pinKind = kind(index), action = pins[4 * index + 3];
-            TextView row = text(true, small);
-            row.setBackground(skin.new Cell(8 * small, false));
-            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            row.setTag(label);
-            CompanionTouch.hostPress(row, CompanionMapPanel::snapshot, seen -> held(label, HELD_PIN, action), seen -> {
-                release();
-                clearSelection();
-                sendPin(seen, pinKind, action);
-            }, this::release);
-            legendRows.add(row);
-            LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-1, -2);
-            if (i == 0 && list.getChildCount() > 0) at.topMargin = 6 * scale; // set apart from the actions
-            list.addView(row, at);
+        pending = null;
+        removeCallbacks(answerTimeout);
+        switch (next.answer) {
+        case Snapshot.REFUSED: case Snapshot.UNROUTABLE:
+            notice(next.answer == Snapshot.REFUSED ? word("The map changed. Tap again.")
+                    : !next.answerText.isEmpty() ? next.answerText : reasonText(next.reason));
+            // A Look not opened leaves the chain as it was.
+            boolean sheet = asked.route == Snapshot.PLACES || asked.route == Snapshot.TREASURE || asked.route == Snapshot.EXITS;
+            if (asked.opens && !sheet && !lookDoors.isEmpty()) lookDoors.remove(lookDoors.size() - 1);
+            break;
+        case Snapshot.STARTED:
+            // A target picked from a sheet: the sheet closes and the pad returns (§3).
+            if (next.sheet != 0) send(snapshot(), 0, asked.label, asked.pin, false); // the card stays in flight
+            break;
+        default:
+            break;
         }
     }
 
-    // A picker row: held, it names itself on the caption line; released over it, it chooses.
-    private void choice(View row, String label, int id) {
-        CompanionTouch.hostPress(row, CompanionMapPanel::snapshot, seen -> held(label, HELD_CHOICE, id), seen -> {
-            release();
-            request(seen, id);
-        }, this::release);
-    }
-
-    // Labels follow pad browsing: its shortcut names each button.
-    private void labelButtons() {
-        boolean choosing = choosing();
-        for (int i = 0; i < list.getChildCount(); ++i) {
-            View child = list.getChildAt(i);
-            if (!(child instanceof TextView) || !(child.getTag() instanceof Integer)) continue;
-            int id = (Integer) child.getTag();
-            String label = child.getContentDescription().toString(); // the label it was built with
-            String key = !padBrowsing ? null : i == 0 && !choosing ? "Y" : choosing ? null :
-                    id == OPEN_SERVICES ? "R1" : id == OPEN_CHESTS ? "X" : id == OPEN_UNEXPLORED ? "L1" : null;
-            say((TextView) child, key == null ? label : "(" + key + ") " + label, false);
-        }
-        for (View row : legendRows) {
-            int index = legendRows.indexOf(row);
-            say((TextView) row, (String) row.getTag(), index == selectedChoice && !choosing);
+    private static String reasonText(int reason) {
+        switch (reason) {
+        case Snapshot.NO_DOOR_DESTINATION: return word("No destination for this doorway");
+        case Snapshot.NO_NEXT_CHART: return word("No chart of the next room");
+        case Snapshot.WORLD_EXIT: return word("Out to the World Map");
+        case Snapshot.ROUTES_PENDING: return word("Finding route...");
+        default: return word("The map changed. Tap again.");
         }
     }
 
-    private boolean has(int action) {
-        for (int i = choosing() ? menu.actions.length : 0; i < menu.actions.length; ++i)
-            if (menu.actions[i] == action) return true;
+    // Pad focus follows the overlays (and an open request in flight); the game gets the pad back when it ends.
+    private void updateFocus() {
+        boolean next = isShown() && !CompanionTouch.hostOwnsInput()
+                && (overlayOpen() || pending != null && pending.opens);
+        CompanionGame.mapOverlayOpen = next;
+        if (next == focus) return;
+        focus = next;
+        if (next) {
+            if (focusStarted != null) focusStarted.run();
+        } else {
+            if (pending == null || pending.label == null) selected = -1; // a pick in flight: kept for a refusal
+            padPin = -1;
+            axisDirection = 0;
+            panX = panY = 0;
+        }
+    }
+
+    // Fills the caption and the column from the last snapshot. Rows are rebuilt only when they change.
+    private void render() {
+        if (scale == 0) return;
+        boolean overlay = overlayOpen(), look = looking();
+        CompanionKit.set(skin, place, area, false);
+        place.setVisibility(overlay ? INVISIBLE : VISIBLE);
+        back.setVisibility(overlay ? VISIBLE : GONE);
+        liveColumn.setVisibility(overlay ? GONE : VISIBLE);
+        overlayColumn.setVisibility(overlay ? VISIBLE : GONE);
+        veil.setVisibility(CompanionTouch.hostOwnsInput() ? VISIBLE : GONE);
+        boolean busy;
+        if (!overlay) busy = showCard();
+        else if (look) busy = showLook();
+        else busy = showSheet();
+        if (busy && !busyShown) postDelayed(dots, DOTS_MS);
+        busyShown = busy;
+        guidePin = guidedPin();
+        updateButtons();
+        updateSelection();
+    }
+
+    // "Finding route" and its three dots, one more each DOTS_MS.
+    private static String busy(String text) {
+        String bare = text.replace("…", "...");
+        while (bare.endsWith(".")) bare = bare.substring(0, bare.length() - 1);
+        int count = (int) (SystemClock.uptimeMillis() / DOTS_MS % 4);
+        return bare + "...".substring(0, count);
+    }
+
+    private static boolean searching(String text) { return text.endsWith("...") || text.endsWith("…"); }
+
+    // The route card (§2, §6). Returns whether it shows a busy state.
+    private boolean showCard() {
+        String goalText, line;
+        int ink = CompanionSkin.WHITE, mark = -1;
+        boolean muted = false, attention = false, isBusy = false;
+        if (pending != null && pending.label != null) {
+            goalText = pending.label;
+            line = busy(word("Finding route"));
+            isBusy = true;
+        } else if (menu.step.isEmpty() && taken != null && SystemClock.uptimeMillis() < takenUntil) {
+            goalText = taken;
+            line = "";
+        } else if (menu.step.isEmpty()) {
+            goalText = word("No route");
+            line = word("Tap a pin, or pick from a list");
+            muted = true;
+        } else {
+            goalText = menu.step;
+            int s = menu.state;
+            if (s == Snapshot.FINDING_ROAD || s == Snapshot.FINDING_FLOORS) {
+                line = busy(menu.hint.isEmpty() ? word("Finding route") : menu.hint);
+                isBusy = true;
+            } else if (menu.bearing == ARRIVED) {
+                mark = ARRIVED;
+                line = menu.hint.isEmpty() ? word("Arrived") : menu.hint;
+            } else if (failure(s)) {
+                attention = true;
+                ink = CompanionSkin.RED;
+                line = "! " + menu.hint;
+            } else {
+                mark = menu.bearing;
+                line = menu.hint;
+            }
+        }
+        skin.text(goal, goalText.replace("…", "..."), muted ? CompanionSkin.WHITE : CompanionSkin.GOLDEN);
+        goal.setAlpha(muted ? .6f : 1f);
+        skin.text(state, line.replace("…", "..."), ink);
+        state.setVisibility(line.isEmpty() ? GONE : VISIBLE);
+        sign.point(mark);
+        sign.setVisibility(mark >= 0 ? VISIBLE : GONE);
+        if ((card.getBackground() != null) != attention) card.setBackground(attention ? skin.new Cell(8 * small, true) : null);
+        // A screen reader hears the drawn mark as the glyph it replaces.
+        state.setContentDescription(mark == ARRIVED ? CompanionSkin.DONE + line
+                : mark >= 0 && mark < SAID_BEARINGS.length ? SAID_BEARINGS[mark] + line : null);
+        return isBusy;
+    }
+
+    // Eighths of a turn clockwise from east, as native CompanionMapSnapshot::bearing counts them.
+    private static final String[] SAID_BEARINGS = {"→ ", "↘ ", "↓ ", "↙ ", "← ", "↖ ", "↑ ", "↗ "};
+
+    // The Look column (§3): which doorway it looks beyond, the room's name and its note, Live map and Go there.
+    private boolean showLook() {
+        String door = lookDoors.isEmpty() ? "" : lookDoors.get(lookDoors.size() - 1);
+        CompanionKit.set(skin, heading, door.isEmpty() ? word("Look") : word("Beyond door") + " " + door, false);
+        scroll.setVisibility(GONE);
+        empty.setVisibility(GONE);
+        sub.setVisibility(VISIBLE);
+        lookButtons.setVisibility(VISIBLE);
+        String note = menu.hint.isEmpty() ? area : area + "\n" + menu.hint;
+        CompanionKit.set(skin, sub, note.replace("…", "..."), false);
         return false;
     }
 
-    private boolean choosing() { return isPicker(menu.actions); }
-
-    private static boolean opensPicker(int action) {
-        return action == OPEN_JUNCTIONS || action == OPEN_CHESTS || action == OPEN_UNEXPLORED || action == OPEN_SERVICES;
+    // The open sheet (§7, §9): its heading, its cards and rows, or its empty or searching text.
+    private boolean showSheet() {
+        String title = !menu.sheetTitle.isEmpty() ? menu.sheetTitle
+                : menu.sheet == Snapshot.TREASURE ? skin.treasure : menu.sheet == Snapshot.EXITS ? word("Exits") : word("Places");
+        CompanionKit.set(skin, heading, title, false);
+        sub.setVisibility(GONE);
+        lookButtons.setVisibility(GONE);
+        scroll.setVisibility(VISIBLE);
+        boolean opened = shownSheet != menu.sheet;
+        boolean changed = opened || shownActions == null || !Arrays.equals(menu.actions, shownActions)
+                || !Arrays.equals(menu.labels, shownLabels) || !Arrays.equals(menu.rows, shownRows)
+                || !Arrays.equals(menu.chambers, shownChambers) || !Arrays.equals(menu.cardPictures, shownPictureIndex)
+                || menu.pictures != shownPictures;
+        if (changed && heldRow >= 0 && !opened) rowsWaiting = true; // a finger is on a row: it waits for the lift
+        else if (changed) buildRows(opened);
+        int targets = 0; // the rows but the Journal link: none shows the empty text beside it
+        for (int i = 0; i < menu.actions.length; i++) if ((field(i, Snapshot.ROW_FLAGS) & Snapshot.ROW_JOURNAL) == 0) targets++;
+        boolean none = targets == 0;
+        boolean isBusy = none && searching(menu.sheetNote);
+        empty.setVisibility(none ? VISIBLE : GONE);
+        if (none) {
+            String note = menu.sheetNote.isEmpty() ? word("Nothing here") : menu.sheetNote;
+            skin.text(empty, isBusy ? busy(note) : note, CompanionSkin.WHITE);
+        }
+        return isBusy;
     }
 
-    private int choiceCount() { return choosing() ? pickerChoices.size() : doorCount; }
-
-    private boolean isPreview() { return location < 0 && image != null; }
-
-    private boolean world() {
-        int key = location < 0 ? ~location : location;
-        return (key >>> 16) == 2 && image != null;
+    private int field(int row, int which) {
+        int at = row * Snapshot.ROW_FIELDS + which;
+        return at < menu.rows.length ? menu.rows[at] : which == Snapshot.ROW_CARD ? -1 : 0;
     }
 
-    private void returnToParty(int seen) {
-        clearSelection();
-        if (choosing()) CompanionView.requestMap(seen, location, CLOSE_JUNCTIONS);
-        else if (isPreview()) CompanionView.requestMap(seen, location, 0);
-    }
-
-    private void toggleSelection() {
-        if (padBrowsing) returnToParty(snapshot());
-        else if (choiceCount() > 0) selectChoice(Math.max(0, currentDestination));
-        else if (menu.actions.length > 0) {
-            padBrowsing = true;
-            updateSelection();
+    private void buildRows(boolean opened) {
+        int keep = !opened && selected >= 0 && shownActions != null && selected < shownActions.length ? shownActions[selected] : 0;
+        rowsWaiting = false;
+        shownSheet = menu.sheet;
+        shownActions = menu.actions;
+        shownLabels = menu.labels;
+        shownRows = menu.rows;
+        shownChambers = menu.chambers;
+        shownPictureIndex = menu.cardPictures;
+        shownPictures = menu.pictures;
+        list.removeAllViews();
+        rowCells.clear();
+        lookCells.clear();
+        rowCards.clear();
+        rowCardPins.clear();
+        int lastCard = Integer.MIN_VALUE, current = -1;
+        ChamberPickerView picture = null;
+        for (int i = 0; i < menu.actions.length; i++) {
+            int cardIndex = field(i, Snapshot.ROW_CARD), flags = field(i, Snapshot.ROW_FLAGS);
+            if (cardIndex != lastCard) {
+                lastCard = cardIndex;
+                picture = null;
+                if (cardIndex >= 0 && cardIndex < menu.chambers.length) {
+                    int art = cardIndex < menu.cardPictures.length ? menu.cardPictures[cardIndex] : -1;
+                    if (art >= 0 && menu.pictures != null) {
+                        picture = new ChamberPickerView(getContext(), skin, menu.pictures, art, menu.chambers[cardIndex], small);
+                        LayoutParams at = new LayoutParams(-1, -2);
+                        at.topMargin = 2 * scale;
+                        list.addView(picture, at);
+                    } else {
+                        TextView head = text(false, small);
+                        head.setPadding(2 * scale, 2 * scale, 2 * scale, scale);
+                        say(head, menu.chambers[cardIndex], false);
+                        list.addView(head, -1, -2);
+                    }
+                }
+            }
+            int tag = field(i, Snapshot.ROW_TAG);
+            rowCards.add(picture);
+            rowCardPins.add(picture != null ? picture.addPin(field(i, Snapshot.ROW_X), field(i, Snapshot.ROW_Y), tag) : -1);
+            if ((flags & Snapshot.ROW_CURRENT) != 0) current = i;
+            LayoutParams at = new LayoutParams(-1, -2);
+            at.topMargin = scale;
+            list.addView(row(i, flags, tag), at);
+        }
+        if (opened) {
+            // A sheet opens on the current goal's row, revealed (N1), else the first.
+            selected = menu.actions.length == 0 ? -1 : Math.max(0, current);
+            selectedCell = 0;
+            scroll.scrollTo(0, 0);
+            if (selected >= 0) reveal(selected);
+        } else {
+            int at = scroll.getScrollY(); // refreshed rows keep the list where it was
+            scroll.post(() -> scroll.scrollTo(0, at));
+            selected = -1;
+            for (int i = 0; i < menu.actions.length && keep != 0; i++) if (menu.actions[i] == keep) selected = i;
+            if (selected < 0 && menu.actions.length > 0) selected = Math.max(0, current);
+            if (selectedCell == 1 && (selected < 0 || lookCells.get(selected) == null)) selectedCell = 0;
         }
     }
 
-    private int guidedPin() {
-        int guided = -1;
-        for (int i = 0; i < pinLabels.length; ++i)
-            if ((kind(i) & GUIDE_PIN) != 0) guided = i;
-        return guided;
+    // The row's two lines: native's label, then its mark or reason.
+    private String[] parts(int i) {
+        String[] split = menu.labels[i].split("\n", 2);
+        return split.length == 2 ? split : new String[] {split[0], ""};
     }
 
-    private void selectChoice(int index) {
-        padBrowsing = true;
-        selectedChoice = index;
+    // A sheet row (§7): a kit row at touch height; the current goal's gold with its tick; a crossed doorway in the
+    // done ink; an Exits row's Look cell at its right; an unroutable treasure plain text over its reason.
+    private View row(int i, int flags, int tag) {
+        String[] parts = parts(i);
+        String first = parts[0], second = parts[1];
+        if (menu.sheet == Snapshot.PLACES && tag != 0 && !first.startsWith(tagText(tag) + ".")) first = tagText(tag) + ". " + first;
+        boolean current = (flags & Snapshot.ROW_CURRENT) != 0, crossed = second.equals("✓") || second.equals("✓");
+        if (crossed) second = "";
+        if ((flags & (Snapshot.ROW_ROUTABLE | Snapshot.ROW_JOURNAL)) == 0) {
+            TextView plain = text(false, small);
+            plain.setBackground(skin.new Cell(8 * small, false)); // unframed: the pad's selection shows on its face
+            plain.setPadding(6 * small, 2 * small, 6 * small, 2 * small);
+            plain.setMinHeight(touch);
+            plain.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            say(plain, second.isEmpty() ? first : first + "\n" + second, false);
+            String reason = second.isEmpty() ? first : second;
+            scroll.hostTap(plain, CompanionMapPanel::snapshot, seen -> hold(i), seen -> {
+                release();
+                notice(reason); // no route: the reason, and no sound (§7)
+            }, this::release);
+            rowCells.add(plain);
+            lookCells.add(null);
+            return plain;
+        }
+        LinearLayout whole = line();
+        LinearLayout main = line();
+        main.setGravity(Gravity.CENTER_VERTICAL);
+        main.setMinimumHeight(touch);
+        main.setPadding(6 * small, 2 * small, 6 * small, 2 * small);
+        main.setBackground(skin.new Cell(8 * small, true));
+        TextView label = text(false, small);
+        skin.text(label, second.isEmpty() ? first : first + "\n" + second,
+                current ? CompanionSkin.GOLDEN : crossed ? CompanionSkin.YELLOW : CompanionSkin.WHITE);
+        main.addView(label, new LayoutParams(0, -2, 1));
+        if (current || crossed) { // the goal's tick, or a crossed doorway's "✓" (design §7)
+            Sign tick = new Sign(getContext());
+            tick.point(ARRIVED);
+            main.addView(tick, new LayoutParams(10 * small, 10 * small));
+        }
+        main.setContentDescription((current ? CompanionSkin.DONE : "") + menu.labels[i].replace("\n", ", "));
+        scroll.hostTap(main, CompanionMapPanel::snapshot, seen -> hold(i), seen -> {
+            release();
+            pick(seen, i);
+        }, this::release);
+        whole.addView(main, new LayoutParams(0, -1, 1));
+        rowCells.add(main);
+        if ((flags & Snapshot.ROW_LOOK) != 0) {
+            TextView look = text(true, small);
+            look.setMinWidth(0);
+            look.setMinimumWidth(0);
+            look.setPadding(4 * small, 0, 4 * small, 0);
+            say(look, word("Look"), false);
+            look.setContentDescription(word("Look") + ", " + first);
+            scroll.hostTap(look, CompanionMapPanel::snapshot, seen -> hold(i), seen -> {
+                release();
+                look(seen, i);
+            }, this::release);
+            LayoutParams at = new LayoutParams(-2, -1);
+            at.leftMargin = scale;
+            whole.addView(look, at);
+            lookCells.add(look);
+        } else {
+            lookCells.add(null);
+        }
+        return whole;
+    }
+
+    // A finger on row `i`: its pin is ringed on the chart and its card while it is held (§6).
+    private void hold(int i) {
+        heldRow = i;
+        heldPin = chartPin(i);
         updateSelection();
-        revealChoice(index);
     }
 
-    private void revealChoice(int index) {
-        if (index < 0) return;
-        if (!choosing()) {
-            if (index < legendRows.size()) {
-                reveal(legendRows.get(index));
-                chart.revealPin(index); // a legend row is its pin: bring the pin into a panned chart's view
-            }
+    private void release() {
+        heldRow = -1;
+        heldPin = -1;
+        updateSelection();
+        if (rowsWaiting) post(this::render);
+    }
+
+    // The live chart's pin a row stands for: the one with its tag in the party's room or on the world, or -1.
+    private int chartPin(int i) {
+        if (looking() || i < 0 || i >= menu.actions.length) return -1;
+        int tag = field(i, Snapshot.ROW_TAG), cardIndex = field(i, Snapshot.ROW_CARD);
+        if (tag == 0 || cardIndex > 0) return -1;
+        // Exits numbers only a lone doorway (its card's "1"): the chart draws it with no tag.
+        if (menu.sheet == Snapshot.EXITS && tag < LETTER_TAG) tag = 0;
+        for (int p = 0; p < pinTags.length && p < pinLabels.length; p++) {
+            if (pinTags[p] != tag) continue;
+            boolean door = p < doorCount && (kind(p) & PIN_KIND_MASK) != WORLD_ENTRANCE;
+            if (menu.sheet == Snapshot.EXITS ? door : menu.sheet == Snapshot.TREASURE ? p >= doorCount : !door) return p;
+        }
+        return -1;
+    }
+
+    // A row tapped, or A on it: its route, the Journal's Treasure page, or its reason (§7).
+    private void pick(int seen, int i) {
+        if (i < 0 || stale(i)) return;
+        int flags = field(i, Snapshot.ROW_FLAGS);
+        if ((flags & Snapshot.ROW_JOURNAL) != 0) {
+            sound(CompanionView.SOUND_SELECT);
+            if (toJournal != null) toJournal.run(); // leaving the tab closes the overlays (`shown`)
+            else send(seen, 0, null, -1, false);
             return;
         }
-        if (index >= pickerChoices.size()) return;
-        View target = pickerChoices.get(index);
-        if (menu.destinations.length > 0 && target.getParent() != null && target.getParent().getParent() instanceof ChamberPickerView)
-            ((ChamberPickerView) target.getParent().getParent()).revealDestination(target, scroll);
-        else reveal(target);
+        if ((flags & Snapshot.ROW_ROUTABLE) == 0) {
+            String[] parts = parts(i);
+            notice(parts[1].isEmpty() ? parts[0] : parts[1]);
+            return;
+        }
+        sound(CompanionView.SOUND_SELECT);
+        send(seen, menu.actions[i], parts(i)[0], chartPin(i), false);
     }
 
-    private void reveal(View row) {
-        row.post(() -> row.requestRectangleOnScreen(new Rect(0, 0, row.getWidth(), row.getHeight()), true));
+    // Row `i` shown is no longer the snapshot's (rows refreshed under a finger wait for its lift): the tap rule's
+    // "still the one shown" (§4) fails, and the notice says so.
+    private boolean stale(int i) {
+        if (shownActions != null && i < shownActions.length && i < menu.actions.length && shownActions[i] == menu.actions[i])
+            return false;
+        notice(word("The map changed. Tap again."));
+        return true;
     }
 
-    void clearSelection() {
-        axisDirection = 0;
-        if (!padBrowsing) return;
-        padBrowsing = false;
-        selectedChoice = -1;
+    // An Exits row's Look cell: Look(1) beyond its doorway.
+    private void look(int seen, int i) {
+        if (i < 0 || stale(i)) return;
+        if ((field(i, Snapshot.ROW_FLAGS) & Snapshot.ROW_LOOK) == 0) {
+            notice(word("The map changed. Tap again.")); // its Look went with a refresh
+            return;
+        }
+        // The pad's place under the Look: this row's Look cell (`show` keeps it for Back).
+        selected = i;
+        selectedCell = 1;
+        sound(CompanionView.SOUND_SELECT);
+        String first = parts(i)[0];
+        int dot = first.indexOf('.');
+        lookDoors.add(dot > 0 && dot <= 2 ? first.substring(0, dot) : "");
+        send(seen, Snapshot.LOOK | (Snapshot.EXIT_ROW - menu.actions[i]), null, -1, true);
+    }
+
+    private void openSheet(int seen, int sheet) {
+        sound(CompanionView.SOUND_SELECT);
+        send(seen, sheet, null, -1, true);
+    }
+
+    // Caption Back, B, controller Back or a tap outside: the top overlay closes (§4).
+    private void closeTop(int seen) {
+        if (!overlayOpen()) return;
+        sound(CompanionView.SOUND_BACK);
+        if (looking() && !lookDoors.isEmpty()) lookDoors.remove(lookDoors.size() - 1);
+        send(seen, Snapshot.CLOSE, null, -1, false);
+    }
+
+    // Y or Live map: every overlay closes.
+    private void closeAll(int seen) {
+        sound(CompanionView.SOUND_BACK);
+        lookDoors.clear();
+        send(seen, 0, null, -1, false);
+    }
+
+    private void endRoute(int seen) {
+        if (!menu.routeSet) return;
+        sound(CompanionView.SOUND_BACK);
+        endAsked = true;
+        send(seen, Snapshot.STOP, null, -1, false);
+    }
+
+    private void goThere(int seen) {
+        sound(CompanionView.SOUND_SELECT);
+        send(seen, Snapshot.GO_THERE, area, -1, false);
+    }
+
+    private static void sound(int kind) { CompanionView.sound(kind); }
+
+    // Sends a Map request on `seen` and waits for its answer: a route's card shows the target being sought at once.
+    private void send(int seen, int route, String label, int pin, boolean opens) {
+        if (seen == 0) return;
+        if (opens) dismissed = false;
+        CompanionView.requestMap(seen, location, route);
+        removeCallbacks(answerTimeout);
+        pending = new Pending(seen, route, label, pin, opens);
+        postDelayed(answerTimeout, ANSWER_MS);
+        updateFocus();
+        render();
+    }
+
+    private void notice(String text) {
+        if (notice == null || text == null || text.isEmpty()) return;
+        say(notice, text, false);
+        notice.setVisibility(VISIBLE);
+        removeCallbacks(hideNotice);
+        postDelayed(hideNotice, NOTICE_MS);
+    }
+
+    // The next tap anywhere clears a notice; the tap still reaches what lies under it.
+    @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && notice != null && notice.getVisibility() == VISIBLE) {
+            removeCallbacks(hideNotice);
+            notice.setVisibility(GONE);
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
+    // Back from CompanionView.mapBack (Android Back, or the game pump's while mapOverlayOpen): the top overlay.
+    // A Back while a request to open is still in flight (nothing shown yet) cancels it: every overlay closes.
+    void closeOverlay() {
+        if (overlayOpen()) closeTop(snapshot());
+        else if (pending != null && pending.opens) closeAll(snapshot());
+    }
+
+    // The Map left the screen (another tab, a battle, Town) or came back: every overlay closes and the pad returns
+    // to the game; the route stays, and the return shows Live (§3, D3).
+    void shown(boolean visible) {
+        if (!dismissed && (menu.sheet != 0 || looking()) || pending != null && pending.opens) {
+            removeCallbacks(answerTimeout);
+            pending = null;
+            lookDoors.clear();
+            int seen = snapshot();
+            if (seen != 0) CompanionView.requestMap(seen, location, 0);
+            dismissed = true;
+            dismissAsked = seen;
+        }
+        heldPin = padPin = -1;
+        updateFocus();
+        if (visible) render();
+    }
+
+    // The quit prompt or the Settings menu took the pad, or gave it back: the overlays close and the veil shows (§10).
+    void hostInput(boolean owned) {
+        if (owned) shown(isShown());
+        updateFocus();
+        render();
+    }
+
+    // The key that opens the last sheet: Y, or R3 where the title binds Y (§5).
+    boolean entryKey(int key) {
+        return key == (free(Snapshot.PAD_Y) ? KeyEvent.KEYCODE_BUTTON_Y : KeyEvent.KEYCODE_BUTTON_THUMBR);
+    }
+
+    // A controller key (first press): true when the Map takes it. With no overlay open only the entry key is the
+    // Map's; with one open every key is, each with one meaning (§5), but Y, X, L2 and R2 where the title binds them.
+    boolean controllerKey(int key) {
+        int seen = snapshot();
+        if (!focus) {
+            if (!entryKey(key) || CompanionTouch.hostOwnsInput() || seen == 0) return false; // laid out later: it renders then
+            openSheet(seen, lastSheet);
+            return true;
+        }
+        if (entryKey(key)) {
+            closeAll(seen);
+            return true;
+        }
+        switch (key) {
+        case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_BACK:
+            closeOverlay(); // also cancels an open still in flight
+            return true;
+        case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER:
+            act(seen);
+            return true;
+        case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1:
+            if (menu.sheet != 0 || looking()) {
+                int from = menu.sheet != 0 ? menu.sheet : lastSheet, at = 0; // a Look's: the sheet under it
+                for (int i = 0; i < SHEETS.length; i++) if (SHEETS[i] == from) at = i;
+                lookDoors.clear(); // opening a sheet ends the Look
+                int next = SHEETS[(at + (key == KeyEvent.KEYCODE_BUTTON_R1 ? 1 : SHEETS.length - 1)) % SHEETS.length];
+                sound(CompanionView.SOUND_MOVE);
+                send(seen, next, null, -1, true);
+            }
+            return true;
+        case KeyEvent.KEYCODE_BUTTON_Y:
+            return false; // bound to the game (R3 is the Map's entry and close key): it keeps its binding
+        case KeyEvent.KEYCODE_BUTTON_X:
+            if (!free(Snapshot.PAD_X)) return false;
+            endRoute(seen);
+            return true;
+        case KeyEvent.KEYCODE_BUTTON_L2:
+            if (!free(Snapshot.PAD_L2)) return false;
+            zoomStep(-1);
+            return true;
+        case KeyEvent.KEYCODE_BUTTON_R2:
+            if (!free(Snapshot.PAD_R2)) return false;
+            zoomStep(1);
+            return true;
+        case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN:
+        case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
+            controllerRepeat(key);
+            return true;
+        default:
+            return true; // eaten: nothing half-reaches the game
+        }
+    }
+
+    // A held key's repeat while the Map has the pad: the D-pad moves on.
+    void controllerRepeat(int key) {
+        if (!focus) return;
+        switch (key) {
+        case KeyEvent.KEYCODE_DPAD_UP: move(-1, true); break;
+        case KeyEvent.KEYCODE_DPAD_DOWN: move(1, true); break;
+        case KeyEvent.KEYCODE_DPAD_LEFT: move(-1, false); break;
+        case KeyEvent.KEYCODE_DPAD_RIGHT: move(1, false); break;
+        default: break;
+        }
+    }
+
+    private void zoomStep(int step) {
+        long now = SystemClock.uptimeMillis();
+        if (chart == null || !world() || step == zoomedStep && now - zoomedAt < 150) return; // a trigger's key and axis are one press
+        zoomedAt = now;
+        zoomedStep = step;
+        chart.zoomTo(viewport.zoom + step, chart.getWidth() / 2f, chart.getHeight() / 2f);
+    }
+
+    // The pad's items in a Look: the chart's door pins, then Live map and Go there.
+    private int[] lookItems() {
+        int[] items = new int[doorCount + 2];
+        int n = 0;
+        for (int i = 0; i < doorCount; i++) if (pins[4 * i + 3] != 0) items[n++] = i;
+        items[n++] = LOOK_LIVE;
+        items[n++] = LOOK_GO;
+        return Arrays.copyOf(items, n);
+    }
+
+    private void move(int direction, boolean vertical) {
+        if (looking()) {
+            int[] items = lookItems();
+            selected = selected < 0 ? 0 : (selected + direction + items.length) % items.length;
+        } else if (menu.sheet != 0 && menu.actions.length > 0) {
+            int count = menu.actions.length;
+            if (vertical) {
+                selected = selected < 0 ? 0 : (selected + direction + count) % count;
+                selectedCell = 0;
+            } else if (selected >= 0 && selected < lookCells.size() && lookCells.get(selected) != null) {
+                selectedCell = direction > 0 ? 1 : 0;
+            } else if (selected >= 0 && selected + direction >= 0 && selected + direction < rowCards.size()
+                    && rowCards.get(selected) != null && rowCards.get(selected + direction) == rowCards.get(selected)) {
+                selected += direction; // the previous or next pin of the same card picture
+            } else return;
+            reveal(selected);
+        } else return;
+        sound(CompanionView.SOUND_MOVE);
         updateSelection();
+        if (padPin >= 0) chart.revealPin(padPin); // the player's own move: a pan, never a zoom (R404)
     }
 
+    private void act(int seen) {
+        if (looking()) {
+            int[] items = lookItems();
+            if (selected < 0 || selected >= items.length) return;
+            int item = items[selected];
+            if (item == LOOK_LIVE) closeAll(seen);
+            else if (item == LOOK_GO) goThere(seen);
+            else lookFurther(seen, item);
+        } else if (selected >= 0 && selected < menu.actions.length) {
+            if (selectedCell == 1) look(seen, selected);
+            else pick(seen, selected);
+        }
+    }
+
+    // A door pin on a Look chart: the room one further, or Live where that is the party's own (N5).
+    private void lookFurther(int seen, int pin) {
+        sound(CompanionView.SOUND_SELECT);
+        lookDoors.add(pinTag(pin));
+        send(seen, pins[4 * pin + 3], null, pin, true);
+    }
+
+    // The selection in the kit's gold frame; a selected row's pin ringed on the chart and its card.
     private void updateSelection() {
         if (scale == 0) return;
-        labelButtons();
-        for (int i = 0; i < pickerChoices.size(); ++i) mark(pickerChoices.get(i), i == selectedChoice);
-        for (int i = 0; i < legendRows.size(); ++i) mark(legendRows.get(i), i == selectedChoice && !choosing());
+        padPin = -1;
+        boolean sheet = focus && menu.sheet != 0 && !looking();
+        int ringed = heldRow >= 0 ? heldRow : sheet ? selected : -1;
+        ChamberPickerView target = ringed >= 0 && ringed < rowCards.size() ? rowCards.get(ringed) : null;
+        for (int i = 0; i < rowCells.size(); i++) {
+            mark(rowCells.get(i), sheet && i == selected && selectedCell == 0);
+            View look = lookCells.get(i);
+            boolean lookChosen = sheet && i == selected && selectedCell == 1;
+            if (look != null && look.isSelected() != lookChosen) {
+                mark(look, lookChosen);
+                say((TextView) look, word("Look"), lookChosen); // its face is small: gold ink too, as Journal's rows
+            }
+            ChamberPickerView picture = rowCards.get(i);
+            if (picture != null && picture != target) picture.ring(-1);
+        }
+        if (target != null) target.ring(rowCardPins.get(ringed));
+        if (sheet && selected >= 0) padPin = chartPin(selected);
+        boolean look = focus && looking();
+        int[] items = look ? lookItems() : new int[0];
+        int item = look && selected >= 0 && selected < items.length ? items[selected] : 0;
+        mark(liveMap, look && item == LOOK_LIVE);
+        mark(goThere, look && item == LOOK_GO);
+        if (look && selected >= 0 && item >= 0) padPin = item;
         chart.invalidate();
     }
 
     private static void mark(View row, boolean chosen) {
+        if (row == null) return;
         row.setSelected(chosen);
         if (row.getBackground() instanceof CompanionSkin.Cell) ((CompanionSkin.Cell) row.getBackground()).mark(chosen, false, false);
     }
 
-    private void moveChoice(int direction, boolean vertical) {
-        int count = choiceCount();
-        if (count == 0) return;
-        int[] spots = menu.destinations;
-        if (!choosing() || spots.length == 0 || selectedChoice < 0) {
-            selectChoice((selectedChoice + direction + count) % count);
-            return;
-        }
-        int picture = spots[selectedChoice * PIN_FIELDS];
-        int first = selectedChoice, end = first + 1;
-        while (first > 0 && spots[(first - 1) * PIN_FIELDS] == picture) --first;
-        while (end < count && spots[end * PIN_FIELDS] == picture) ++end;
-        if (vertical) {
-            if (menu.chambers.length == 1) return;
-            int next = direction > 0 ? end % count : (first + count - 1) % count;
-            while (next > 0 && spots[(next - 1) * PIN_FIELDS] == spots[next * PIN_FIELDS]) --next;
-            selectChoice(next);
-        } else {
-            int size = end - first;
-            selectChoice(first + (selectedChoice - first + direction + size) % size);
-        }
+    private void reveal(int i) {
+        if (i < 0 || i >= rowCells.size()) return;
+        View row = rowCells.get(i);
+        View whole = row.getParent() instanceof LinearLayout && row.getParent() != list ? (View) row.getParent() : row;
+        whole.post(() -> whole.requestRectangleOnScreen(new Rect(0, 0, whole.getWidth(), whole.getHeight()), true));
     }
 
-    // Each key the Map takes runs a waiting rebuild first (flushRows); a key it leaves to the game does not.
-    boolean controllerKey(int key) {
-        int count = choiceCount();
-        int seen = snapshot();
-        if (key == KeyEvent.KEYCODE_BUTTON_THUMBR && (count > 0 || menu.actions.length > 0 || isPreview())) {
-            flushRows();
-            count = choiceCount();
-            seen = snapshot();
-            if (count == 0 && (isPreview() || choosing())) returnToParty(seen);
-            else toggleSelection();
-            return true;
-        }
-        if (!padBrowsing) return false;
-        switch (key) {
-        case KeyEvent.KEYCODE_BUTTON_R1:
-            if (!has(OPEN_SERVICES)) return false;
-            flushRows();
-            CompanionView.requestMap(seen, location, OPEN_SERVICES);
-            return true;
-        case KeyEvent.KEYCODE_BUTTON_L1:
-            if (!has(OPEN_UNEXPLORED)) return false;
-            flushRows();
-            CompanionView.requestMap(seen, location, OPEN_UNEXPLORED);
-            return true;
-        case KeyEvent.KEYCODE_BUTTON_X:
-            if (!has(OPEN_CHESTS)) return false;
-            flushRows();
-            CompanionView.requestMap(seen, location, OPEN_CHESTS);
-            return true;
-        case KeyEvent.KEYCODE_BUTTON_Y:
-            if (menu.actions.length == 0) return false;
-            flushRows();
-            CompanionView.requestMap(seen, location, menu.actions[0]);
-            if (!choosing() && !opensPicker(menu.actions[0])) clearSelection();
-            return true;
-        case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_UP:
-            flushRows();
-            moveChoice(-1, key == KeyEvent.KEYCODE_DPAD_UP);
-            return true;
-        case KeyEvent.KEYCODE_DPAD_RIGHT: case KeyEvent.KEYCODE_DPAD_DOWN:
-            flushRows();
-            moveChoice(1, key == KeyEvent.KEYCODE_DPAD_DOWN);
-            return true;
-        case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER:
-            flushRows();
-            if (choosing() && selectedChoice >= 0) {
-                CompanionView.requestMap(seen, location, menu.actions[1 + selectedChoice]);
-                clearSelection();
-            } else if (selectedChoice >= 0) activatePin(seen, selectedChoice);
-            else returnToParty(seen);
-            return true;
-        case KeyEvent.KEYCODE_BUTTON_B:
-            flushRows();
-            returnToParty(seen);
-            return true;
-        default: return false;
-        }
-    }
-
-    boolean browsing() { return padBrowsing; }
-
+    // A controller motion while the Map has the pad: the left stick or hat moves the selection, the right stick
+    // pans the chart, the triggers zoom. CompanionGame passes the game a centred copy.
     boolean controllerMotion(MotionEvent event) {
-        if (!padBrowsing) return false;
+        if (!focus) return false;
         float x = event.getAxisValue(MotionEvent.AXIS_HAT_X), y = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
         if (x == 0 && y == 0) {
             x = event.getAxisValue(MotionEvent.AXIS_X);
@@ -863,14 +1298,27 @@ final class CompanionMapPanel extends LinearLayout {
         boolean vertical = Math.abs(y) > Math.abs(x);
         float axis = vertical ? y : x;
         int direction = axis > .55f ? 1 : axis < -.55f ? -1 : 0;
-        int held = vertical && choosing() && menu.destinations.length > 0 ? 2 * direction : direction;
-        if (held != axisDirection && direction != 0) {
-            flushRows();
-            moveChoice(direction, vertical);
+        int held = vertical ? 2 * direction : direction;
+        if (held != axisDirection) {
+            removeCallbacks(stickRepeat);
+            if (direction != 0) {
+                move(direction, vertical);
+                postDelayed(stickRepeat, ViewConfiguration.getKeyRepeatTimeout());
+            }
         }
         axisDirection = held;
-        // Browsing owns the stick and D-pad: CompanionGame passes the game a centred copy (D6).
-        return true; // was direction != 0: a 40% push walked the party while browsing
+        float rx = event.getAxisValue(MotionEvent.AXIS_Z), ry = event.getAxisValue(MotionEvent.AXIS_RZ);
+        boolean panning = panX != 0 || panY != 0;
+        panX = Math.abs(rx) > .25f ? rx : 0;
+        panY = Math.abs(ry) > .25f ? ry : 0;
+        if (!panning && (panX != 0 || panY != 0)) post(panTick);
+        float left = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
+        float right = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
+        // One step a press: on the trigger's edge, not each motion while it is held.
+        int trigger = left > .5f && free(Snapshot.PAD_L2) ? -1 : right > .5f && free(Snapshot.PAD_R2) ? 1 : 0;
+        if (trigger != 0 && trigger != triggerHeld) zoomStep(trigger);
+        triggerHeld = trigger;
+        return true;
     }
 
     private int kind(int index) { return pins[4 * index + 2]; }
@@ -884,14 +1332,26 @@ final class CompanionMapPanel extends LinearLayout {
         return tag >= LETTER_TAG ? Character.toString((char) ('A' + tag - LETTER_TAG)) : Integer.toString(tag);
     }
 
-    private void activatePin(int seen, int index) {
-        if (image == null || index >= pinLabels.length) return;
-        sendPin(seen, kind(index), pins[4 * index + 3]);
+    private int guidedPin() {
+        int guided = -1;
+        for (int i = 0; i < pinLabels.length; ++i)
+            if ((kind(i) & GUIDE_PIN) != 0) guided = i;
+        return guided;
     }
 
-    private void sendPin(int seen, int pinKind, int action) {
-        if ((pinKind & PIN_KIND_MASK) == WORLD_ENTRANCE) clearSelection();
-        CompanionView.requestMap(seen, location, action);
+    // A chart tap (the tap rule, §4): on a Sheet it only closes the sheet; on a Look a door pin looks one room
+    // further and anywhere else goes back; on Live a pin starts its route (§7).
+    private void tapChart(int seen, int down, int up) {
+        if (looking()) {
+            if (down >= 0 && up == down && down < doorCount && pins[4 * down + 3] != 0) lookFurther(seen, down);
+            else if (down < 0 && (up < 0 || up >= doorCount || pins[4 * up + 3] == 0)) closeTop(seen); // away from pins
+        } else if (menu.sheet != 0) {
+            closeTop(seen);
+        } else if (down >= 0 && up == down) {
+            sound(CompanionView.SOUND_SELECT);
+            String tag = pinTag(down);
+            send(seen, pins[4 * down + 3], down < pinLabels.length ? pinLabels[down] : tag, down, false);
+        }
     }
 
     private boolean hasPartyMarker() {
@@ -904,32 +1364,35 @@ final class CompanionMapPanel extends LinearLayout {
         viewport.centerY = markerY + .5f;
     }
 
+    // The fixed buttons' states: End route dims with no route; the chart controls' slots stay, each shown only where
+    // it applies (Centre on the world and a room that pans, - and + on the world).
     private void updateButtons() {
-        // Center on party shows on the world and in a live room whose art pans; the zoom buttons stay world-only.
-        boolean preview = isPreview(), world = world();
-        locate.setVisibility(!preview && (world || chart.pans()) ? VISIBLE : GONE);
-        zoomRow.setVisibility(preview || world || locate.getVisibility() == VISIBLE ? VISIBLE : GONE);
-        enable(locate, hasPartyMarker() && chart.pans());
+        if (chart == null) return;
+        boolean world = world(), pans = chart.pans();
+        centre.setVisibility(world || pans ? VISIBLE : INVISIBLE);
+        zoomOut.setVisibility(world ? VISIBLE : INVISIBLE);
+        zoomIn.setVisibility(world ? VISIBLE : INVISIBLE);
+        enable(centre, hasPartyMarker() && pans);
         enable(zoomOut, image != null && viewport.zoom > 1);
         enable(zoomIn, image != null && viewport.zoom < MAX_ZOOM);
+        enable(end, menu.routeSet);
     }
 
     private void enable(View button, boolean enabled) {
+        if (button.isEnabled() == enabled) return;
         button.setEnabled(enabled);
         button.setAlpha(enabled ? 1f : .4f);
     }
 
-    // Drawn marks for what the game font has no glyph for.
-    private final class Mark extends View {
-        static final int ARROW = 0, RING = 1, MINUS = 2, PLUS = 3;
-        private final int kind;
+    // The route card's bearing arrow, or the gold tick of an arrival or the current goal's row.
+    private final class Sign extends View {
         private int direction = -1;
         private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path shape = new Path();
 
-        Mark(Context context, int kind) {
+        Sign(Context context) {
             super(context);
-            this.kind = kind;
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
         void point(int bearing) {
@@ -939,21 +1402,19 @@ final class CompanionMapPanel extends LinearLayout {
         }
 
         @Override protected void onDraw(Canvas canvas) {
-            float cx = getWidth() / 2f, cy = getHeight() / 2f, u = scale;
+            float cx = getWidth() / 2f, cy = getHeight() / 2f, u = small;
             ink.setStyle(Paint.Style.FILL);
-            ink.setColor(skin.palette[1]);
-            if (kind == ARROW && direction == ARRIVED) {
-                // A tick: the route's goal is reached.
+            ink.setColor(CompanionSkin.GOLD);
+            if (direction == ARRIVED) {
                 ink.setStyle(Paint.Style.STROKE);
                 ink.setStrokeWidth(2 * u);
                 ink.setStrokeCap(Paint.Cap.SQUARE);
-                ink.setColor(CompanionSkin.GOLD);
                 shape.rewind();
                 shape.moveTo(cx - 3.5f * u, cy);
                 shape.lineTo(cx - u, cy + 2.5f * u);
                 shape.lineTo(cx + 3.5f * u, cy - 2.5f * u);
                 canvas.drawPath(shape, ink);
-            } else if (kind == ARROW && direction >= 0) {
+            } else if (direction >= 0) {
                 canvas.save();
                 canvas.translate(cx, cy);
                 canvas.rotate(direction * 45f);
@@ -966,18 +1427,8 @@ final class CompanionMapPanel extends LinearLayout {
                 shape.lineTo(-.5f * u, 1.5f * u);
                 shape.lineTo(-.5f * u, 4 * u);
                 shape.close();
-                ink.setColor(CompanionSkin.GOLD);
                 canvas.drawPath(shape, ink);
                 canvas.restore();
-            } else if (kind == RING) {
-                ink.setStyle(Paint.Style.STROKE);
-                ink.setStrokeWidth(1.5f * small);
-                canvas.drawCircle(cx, cy, 4 * small, ink);
-                ink.setStyle(Paint.Style.FILL);
-                canvas.drawCircle(cx, cy, 1.5f * small, ink);
-            } else if (kind == MINUS || kind == PLUS) {
-                canvas.drawRect(cx - 4 * small, cy - small, cx + 4 * small, cy + small, ink);
-                if (kind == PLUS) canvas.drawRect(cx - small, cy - 4 * small, cx + small, cy + 4 * small, ink);
             }
         }
     }
@@ -986,19 +1437,26 @@ final class CompanionMapPanel extends LinearLayout {
         private static final int CHEST_TIP_DP = 22;
         private final RectF bounds = new RectF();
         private final RectF visibleMap = new RectF();
+        private final RectF dimmed = new RectF(); // where the last chart of this room shows dimmed (§9)
         private final Paint paint = new Paint();
         private final Path heading = new Path();
         private final Path routeTick = new Path(), street = new Path();
-        private final GestureDetector drag;
         private final ScaleGestureDetector pinch;
         private final SparseArray<Bitmap> glyphs = new SparseArray<>();
         private final Rect glyphTo = new Rect();
+        private final int slop;
         private float fit, scale, pinched = 1;
-        private int downSnapshot, downAction, downTurn; // a tap on a replaced chart is refused natively
+        // The tap rule's finger: where it went down, the snapshot and host turn then, the pin under it, and whether
+        // a lift may still act (no drag past slop, no second finger).
+        private float downX, downY, lastX, lastY;
+        private int downSeen, downTurn, downPin = -1, downAction; // downAction: the pin's route at finger-down
+        private int downMode; // what the chart showed at finger-down: Live 0, the sheet's code, the Look's key
+        private boolean alive, dragging, several;
 
         Chart(Context context) {
             super(context);
             paint.setFilterBitmap(false);
+            slop = ViewConfiguration.get(context).getScaledTouchSlop();
             heading.moveTo(12, 0);
             heading.lineTo(-8, -8);
             heading.lineTo(-4, 0);
@@ -1008,34 +1466,6 @@ final class CompanionMapPanel extends LinearLayout {
             routeTick.lineTo(-7, -4.5f);
             routeTick.lineTo(-7, 4.5f);
             routeTick.close();
-            drag = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
-                @Override public boolean onDown(MotionEvent event) {
-                    downSnapshot = snapshot();
-                    downTurn = CompanionTouch.hostTurn();
-                    int hit = pinAt(event.getX(), event.getY());
-                    downAction = hit >= 0 ? pins[4 * hit + 3] : 0;
-                    return true;
-                }
-
-                // A chart pin keeps its one-tap pick: the pin under the finger at lift, if it went down there.
-                @Override public boolean onSingleTapUp(MotionEvent event) {
-                    int hit = pinAt(event.getX(), event.getY());
-                    boolean same = hit >= 0 && pins[4 * hit + 3] == downAction;
-                    if (same && downSnapshot != 0 && CompanionTouch.sameHostTurn(downTurn)) {
-                        clearSelection();
-                        activatePin(downSnapshot, hit);
-                    }
-                    return same;
-                }
-
-                @Override public boolean onScroll(MotionEvent down, MotionEvent move, float dx, float dy) {
-                    if (!pans()) return false; // a room drags as the world chart does
-                    panBy(dx, dy);
-                    return true;
-                }
-            });
-            drag.setIsLongpressEnabled(false);
-            drag.setOnDoubleTapListener(null);
             // Pinching moves the zoom one whole step at a time.
             pinch = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
@@ -1056,10 +1486,77 @@ final class CompanionMapPanel extends LinearLayout {
             pinch.setStylusScaleEnabled(false);
         }
 
-        @Override public boolean onTouchEvent(MotionEvent event) {
-            if (scale > 0) {
-                if (world()) pinch.onTouchEvent(event);
-                drag.onTouchEvent(event);
+        private int mode() { return !overlayOpen() ? 0 : looking() ? location : menu.sheet; } // which sheet or Look
+
+        // The finger, at any point of this event (its batched history too), is past touch slop from finger-down.
+        private boolean beyondSlop(MotionEvent e) {
+            for (int h = 0; h <= e.getHistorySize(); h++) {
+                float x = h < e.getHistorySize() ? e.getHistoricalX(h) : e.getX();
+                float y = h < e.getHistorySize() ? e.getHistoricalY(h) : e.getY();
+                if (Math.abs(x - downX) > slop || Math.abs(y - downY) > slop) return true;
+            }
+            return false;
+        }
+
+        // The tap rule (§4): finger-down marks the pin under it, a lift there acts once; a drag past slop pans and
+        // never acts, and a second finger cancels the tap (and pinches the world chart).
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (scale > 0 && world()) pinch.onTouchEvent(e);
+            int action = e.getActionMasked();
+            switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                downX = lastX = e.getX();
+                downY = lastY = e.getY();
+                downSeen = snapshot();
+                downTurn = CompanionTouch.hostTurn();
+                alive = downSeen != 0 && !CompanionTouch.hostOwnsInput();
+                dragging = several = false;
+                downPin = alive && scale > 0 && (looking() || menu.sheet == 0) ? pinAt(e.getX(), e.getY()) : -1;
+                if (looking() && downPin >= doorCount) downPin = -1; // a Look offers its door pins only
+                downAction = downPin >= 0 ? pins[4 * downPin + 3] : 0;
+                downMode = mode();
+                heldPin = downPin;
+                invalidate();
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                several = true;
+                alive = false;
+                heldPin = -1;
+                invalidate();
+                break;
+            case MotionEvent.ACTION_POINTER_UP: {
+                int stays = e.getActionIndex() == 0 ? 1 : 0;
+                lastX = e.getX(stays);
+                lastY = e.getY(stays);
+                break;
+            }
+            case MotionEvent.ACTION_MOVE:
+                if (!dragging && !several && beyondSlop(e)) {
+                    dragging = true;
+                    alive = false;
+                    heldPin = -1;
+                    invalidate();
+                }
+                if (dragging && !several && e.getPointerCount() == 1 && pans()) panBy(lastX - e.getX(), lastY - e.getY());
+                lastX = e.getX();
+                lastY = e.getY();
+                break;
+            case MotionEvent.ACTION_UP:
+                heldPin = -1;
+                if (beyondSlop(e) || mode() != downMode) alive = false; // a drag, or another overlay since down
+                if (alive && CompanionTouch.sameHostTurn(downTurn)) {
+                    if (downPin >= 0 && (4 * downPin + 3 >= pins.length || pins[4 * downPin + 3] != downAction))
+                        notice(word("The map changed. Tap again.")); // the pin is no longer the one shown (§4)
+                    else tapChart(downSeen, downPin, scale > 0 ? pinAt(e.getX(), e.getY()) : -1);
+                }
+                alive = false;
+                invalidate();
+                break;
+            default:
+                alive = false;
+                heldPin = -1;
+                invalidate();
+                break;
             }
             return true;
         }
@@ -1119,8 +1616,6 @@ final class CompanionMapPanel extends LinearLayout {
             place();
         }
 
-        int revealAfterPlace = -1; // a pin the next `place()` brings into view
-
         // Pans just enough, on each axis the art scrolls along, to put pin `i` inside the view's margins.
         void revealPin(int i) {
             if (!pans() || i < 0 || 4 * i + 1 >= pins.length) return;
@@ -1133,7 +1628,8 @@ final class CompanionMapPanel extends LinearLayout {
         }
 
         // Pans by view pixels from where the art shows and stores a centre it can reach, so an edge leaves no dead zone.
-        private void panBy(float dx, float dy) {
+        void panBy(float dx, float dy) {
+            if (image == null || scale <= 0) return;
             int w = getWidth(), h = getHeight();
             viewport.centerX = clampCenter(clampCenter(viewport.centerX, image.getWidth(), w) + dx / scale, image.getWidth(), w);
             viewport.centerY = clampCenter(clampCenter(viewport.centerY, image.getHeight(), h) + dy / scale, image.getHeight(), h);
@@ -1172,18 +1668,15 @@ final class CompanionMapPanel extends LinearLayout {
             }
             visibleMap.set(bounds);
             visibleMap.intersect(0, 0, w, h);
-            updateButtons(); // Center on party follows whether the art pans
+            updateButtons(); // Centre follows whether the art pans
             invalidate();
-            if (revealAfterPlace >= 0 && scale != 0) {
-                int pin = revealAfterPlace;
-                revealAfterPlace = -1;
-                revealPin(pin);
-            }
         }
 
         @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
             super.onLayout(changed, l, t, r, b);
             place();
+            // A kept world centre (N9) still brings the party into view when it returns there.
+            if (changed && hasPartyMarker()) follow();
         }
 
         // The pin nearest the point, within 24 dp, or -1.
@@ -1226,22 +1719,26 @@ final class CompanionMapPanel extends LinearLayout {
             return Math.max(9 * unit, Math.min(y, getHeight() - 3 * unit));
         }
 
-        // A pin's letter or number in the game font, centred on x with its baseline at y.
+        // Text in the game font, centred on x with its baseline at y; a space takes a no-break space's advance.
         private void drawTag(Canvas canvas, String tag, float x, float y, int size) {
-            float left = x - skin.wordWidth(tag) * size / 2f;
+            float left = x - textWidth(tag) * size / 2f;
             for (int i = 0; i < tag.length(); ++i) {
                 char code = tag.charAt(i);
-                Bitmap glyph = glyphs.get(code);
-                if (glyph == null) {
-                    glyph = skin.glyph(code, null);
-                    glyphs.put(code, glyph);
+                if (code != ' ') {
+                    Bitmap glyph = glyphs.get(code);
+                    if (glyph == null) {
+                        glyph = skin.glyph(code, null);
+                        glyphs.put(code, glyph);
+                    }
+                    int l = Math.round(left);
+                    glyphTo.set(l, Math.round(y) - 8 * size, l + 8 * size, Math.round(y));
+                    canvas.drawBitmap(glyph, null, glyphTo, paint);
                 }
-                int l = Math.round(left);
-                glyphTo.set(l, Math.round(y) - 8 * size, l + 8 * size, Math.round(y));
-                canvas.drawBitmap(glyph, null, glyphTo, paint);
-                left += skin.wordWidth(Character.toString(code)) * size;
+                left += skin.wordWidth(code == ' ' ? " " : Character.toString(code)) * size;
             }
         }
+
+        private int textWidth(String text) { return skin.wordWidth(text.replace(' ', ' ')); }
 
         // `goal` draws only the guided pin, which sits over the route line; otherwise all the others.
         private void drawChests(Canvas canvas, boolean goal) {
@@ -1287,10 +1784,6 @@ final class CompanionMapPanel extends LinearLayout {
                     paint.setColor(0xffffbf47);
                     canvas.drawCircle(x, y - 3 * u, 7 * u, paint);
                 }
-                if (i == selectedChoice && !choosing()) {
-                    paint.setColor(0xffffdd74);
-                    canvas.drawRect(x - 6 * u, y - 9 * u, x + 6 * u, y + 3 * u, paint);
-                }
                 int kind = kind(i) & PIN_KIND_MASK;
                 boolean entry = kind == ENTRANCE || kind == CROSSED_ENTRANCE;
                 boolean crossed = kind == CROSSED || kind == CROSSED_ENTRANCE;
@@ -1312,6 +1805,34 @@ final class CompanionMapPanel extends LinearLayout {
                 String tag = pinTag(i);
                 if (!tag.isEmpty()) drawTag(canvas, tag, x, y + u / 2, size);
             }
+        }
+
+        // The ring and name tag of the pin under a finger, held through a row, in flight or the pad's (M4, §6).
+        private void drawRing(Canvas canvas, int i) {
+            if (i < 0 || i >= pinLabels.length || 4 * i + 1 >= pins.length || i == offscreenExit()) return;
+            float u = CompanionSkin.dp(getContext(), 2);
+            int size = Math.max(1, Math.round(5 * u / 8));
+            float x = pinX(i), y = i < doorCount ? pinY(i) - 3 * u : pinY(i);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(3 * u);
+            paint.setColor(0xff402218);
+            canvas.drawCircle(x, y, 11 * u, paint);
+            paint.setStrokeWidth(1.5f * u);
+            paint.setColor(CompanionSkin.GOLD);
+            canvas.drawCircle(x, y, 11 * u, paint);
+            paint.setStyle(Paint.Style.FILL);
+            String name = pinLabels[i].replace("…", "...");
+            if (name.startsWith(CompanionSkin.DONE)) name = name.substring(CompanionSkin.DONE.length());
+            if (name.isEmpty()) return;
+            float half = textWidth(name) * size / 2f + 2 * u, tall = 8 * size + 3 * u;
+            float cx = x + 13 * u + half;
+            if (cx + half > getWidth()) cx = x - 13 * u - half; // beside the pin, on the side with room
+            cx = Math.max(half, Math.min(getWidth() - half, cx));
+            float top = Math.max(0, Math.min(getHeight() - tall, y - tall / 2));
+            paint.setColor(0xff22190e);
+            canvas.drawRect(cx - half, top, cx + half, top + tall, paint);
+            paint.setColor(0xffffffff);
+            drawTag(canvas, name, cx, top + tall - 1.5f * u, size);
         }
 
         private void drawChestBearing(Canvas canvas, float density) {
@@ -1356,7 +1877,21 @@ final class CompanionMapPanel extends LinearLayout {
         }
 
         @Override protected void onDraw(Canvas canvas) {
-            if (bounds.isEmpty()) return;
+            if (bounds.isEmpty()) {
+                // No chart in a room with a snapshot (a load, fade or title): the last chart of this room dimmed,
+                // else the panel colour and a line; before the first snapshot, blank (§9).
+                if (lastArt != null && lastArtKey == location && location != 0) {
+                    float k = Math.min(getWidth() / (float) lastArt.getWidth(), getHeight() / (float) lastArt.getHeight());
+                    float w = lastArt.getWidth() * k, h = lastArt.getHeight() * k;
+                    dimmed.set((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2);
+                    paint.setColor(0x60ffffff);
+                    canvas.drawBitmap(lastArt, null, dimmed, paint);
+                } else if (menu != Snapshot.NONE) {
+                    paint.setColor(0xffffffff);
+                    drawTag(canvas, word("No map here"), getWidth() / 2f, getHeight() / 2f, small);
+                }
+                return;
+            }
             paint.setColor(0xffffffff);
             canvas.drawBitmap(image, null, bounds, paint);
             int[] walk = menu.walk;
@@ -1403,6 +1938,7 @@ final class CompanionMapPanel extends LinearLayout {
                 canvas.restore();
             }
             if (hiddenExit >= 0) drawEdgeArrow(canvas, hiddenExit, density);
+            drawRing(canvas, heldPin >= 0 ? heldPin : pending != null && pending.pin >= 0 ? pending.pin : padPin);
         }
     }
 }

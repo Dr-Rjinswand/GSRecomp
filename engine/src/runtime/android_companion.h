@@ -1,6 +1,7 @@
 #pragma once
 // Android only (android_companion.cpp, built into gbarecomp_imgui on phones): the companion screen's contract
 // between the running title and Java (CompanionActivity, CompanionGame and its views).
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -265,8 +266,8 @@ bool android_set_party_panel(const CompanionPartyPanel& panel);
 // the game's refusal (refused, one line) or one card per hero the action changes (its name, then the
 // changes); none for a Use or a hero's choices. Value -1 ends the aim after a confirming Tap.
 void android_set_party_preview(int snapshot, int value, bool refused, const std::vector<std::string>& lines);
-// One Map snapshot: the area and its chart, the party marker, the pins and the header.
-// The header offers destination pickers or ends guidance. A picker sends Back followed by its rows.
+// One Map snapshot: the area and its chart, the party marker, the pins, the route card (state, step, caption),
+// the open sheet's rows and the answer to the last Map request. Java owns the fixed buttons (design §2).
 struct CompanionMapSnapshot {
     std::string area;
     int location = 0;
@@ -284,15 +285,69 @@ struct CompanionMapSnapshot {
     // Toward the next step in eighths of a turn clockwise from east, Arrived, or -1 for none.
     enum { Arrived = 8 };
     int bearing = -1;
+    // The open sheet's rows: each row's request action (a route; a negative treasure key is an unroutable
+    // row, never sent) and its label (first line, then "\n" and its mark or reason words).
     std::vector<int> actions;
     std::vector<std::string> action_labels;
-    // Each chest or exit action after Back carries its chamber picture index,
-    // x and y on the 128 × 96 tile, tag (as `tags`), and these display flags.
-    enum { Current = 1, Chest = 2 };
-    std::vector<std::string> chambers;
-    std::vector<int> chamber_pins;
+    // RowFields ints per row: its card (index into `chambers`, -1 none), RowFlag bits, x and y of its pin on
+    // the card's 128 × 96 picture (-1: none), and its tag (as `tags`; 0 none).
+    enum { RowCard, RowFlags, RowX, RowY, RowTag, RowFields };
+    enum RowFlag {
+        RowRoutable = 1,   // a tap sends its action
+        RowCurrent = 2,    // the current goal's row (gold, ticked)
+        RowCrossed = 4,    // an Exits row the party has crossed
+        RowUnexplored = 8, // an Exits row never crossed
+        RowLook = 16,      // an Exits row with a Look cell: Look | n, for the row's action ExitRow - n
+        RowJournal = 32,   // the World Map's "Treasure in other places" row: Java turns to the Journal, sends nothing
+    };
+    std::vector<int> rows;
+    std::vector<std::string> chambers; // each card's one-line heading ("Here", "2 doors away")
+    std::vector<int> card_pictures;    // each card's picture in the pictures sent (-1: a text heading)
     std::vector<int> walk; // remaining street or aisle, in pairs of chart coordinates
     int stop = -1;         // the walk point (pair index) where the current leg ends; -1: the last point
+    // Map request actions beyond a row's or pin's own route (`DestinationRouter` holds the same values):
+    // 0 closes every overlay (Live); Close closes the top overlay (a Look level, else the sheet); Stop ends the
+    // route; Places, Treasure and Exits open that sheet; Look | n opens Look(1) beyond Exits row n (its action
+    // is ExitRow - n); on a Look chart a door pin's route looks one room further; GoThere routes to the live
+    // room's doorway that began the Look chain.
+    enum MapAction { Close = -3, Stop = -4, Treasure = -5, Exits = -6, ExitRow = -6, Places = 3 << 16,
+                     Look = 8 << 16, GoThere = 9 << 16 };
+    // The answer to the last Map request taken, kept in every snapshot until the next one (design §6). Java
+    // pairs it with its own request by (opening, route).
+    enum Outcome {
+        NoAnswer,   // no Map request taken yet
+        Started,    // a route was set (or replaced) from the request
+        Opened,     // a sheet or a Look level opened
+        Closed,     // an overlay closed, or the route ended (Stop)
+        Refused,    // the request named another snapshot, the party moved or a state loaded, or it named
+                    // nothing this snapshot offers: "The map changed. Tap again."
+        Unroutable, // understood, but no route or look: `reason`, and `answer_text` in the player's words
+    };
+    enum Reason {
+        NoReason,
+        TreasureReason,    // the treasure row's own words (a gift, a place-only reward, unreachable, the World Map)
+        NoDoorDestination, // "No destination for this doorway"
+        NoNextChart,       // "No chart of the next room"
+        WorldExit,         // Look is not offered onto the World Map
+        RoutesPending,     // the treasure routes need the world's places, not read yet ("Finding route...")
+    };
+    // `status` words: the answer (opening, route, outcome, reason), the route card's state
+    // (DestinationRouter::Progress::State, 0 Idle), whether a goal is set, the open sheet (Places, Treasure,
+    // Exits or 0) and the pad keys the title's config leaves free (PadFree bits).
+    enum StatusWord { AnswerOpening, AnswerRoute, AnswerOutcome, AnswerReason, RouteState, RouteSet, Sheet, PadFreeKeys,
+                      StatusWords };
+    enum PadFree { PadY = 1, PadX = 2, PadL2 = 4, PadR2 = 8 };
+    // The `RouteState` word: DestinationRouter::Progress::State, in its order (asserted there).
+    enum RouteCard { RouteIdle, RouteReached, RouteWalk, RouteStuck, RouteFindingFloors, RouteFindingRoad, RouteExplore,
+                     RouteArrived, RouteNoCrossedRoute, RouteNoLanding, RouteNoChart, RouteNoRoute, RouteLeave };
+    int answer_opening = 0, answer_route = 0, answer = NoAnswer, reason = NoReason;
+    std::string answer_text;
+    int state = 0;
+    int route_set = 0; // 0 no goal, 1 a goal, 2 a treasure's (a Journal treasure or a chest: its taking ends it)
+    int sheet = 0;
+    std::string sheet_title; // the open sheet's heading ("Places", "Treasure in Vault 2/6", "Exits")
+    std::string sheet_note;  // its empty or searching line ("No treasure left here.", "Finding doorways..."), or ""
+    int pad_free = 0;
     bool operator==(const CompanionMapSnapshot&) const = default;
     void add(int id, std::string label) {
         actions.push_back(id);
@@ -338,8 +393,18 @@ bool android_read_request_event(const SDL_Event& event);
 // The surface's request, or none once it is 250 ms old.
 CompanionRequest android_peek_request(CompanionRequest::Surface surface);
 CompanionRequest android_take_request(CompanionRequest::Surface surface);
+// The Map's menu sounds (CompanionView.sound: 0 move, 1 select, 2 back): Java's events, queued as the pump reads
+// them, taken at the title's frame entry (companion_map::play_sounds) apart from the one request slot, so none
+// is dropped.
+enum CompanionSound { kSoundMove, kSoundSelect, kSoundBack, kSounds };
+std::vector<int> android_take_sounds();
+// The pad keys the title's config binds to no game button or hotkey (CompanionMapSnapshot::PadFree), as the game
+// pump last read the config (android_pump_input).
+inline std::atomic<int> companion_pad_free{0};
 // The quit prompt or the Settings menu owns input. Java hears each change.
 void android_set_host_input(bool owned);
+// Host input took the pad: the Map's next sample closes its overlays (design §3), as Java's request to is dropped.
+inline std::atomic<bool> companion_map_dismissed{false};
 // The opening that Android Back steps out of, or zero.
 void android_set_battle_back(int opening);
 // The key pressed for a touch. Hold 0 to let it up. Returns the key held before.

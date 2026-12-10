@@ -489,13 +489,17 @@ public:
         const auto row = bytes(rooms + (room & 511) * 8, 8);
         return row.empty() ? ~0u : row[2];
     }
-    // Every exit row of `room` entered by `entry` whose story flag lets it lead on, as target keys.
-    // The survey walks these rather than `leads`: a door the explorer cannot follow to its exit
-    // call still has its row here.
-    std::vector<int> exits(unsigned room, unsigned entry) {
+    // Every exit row of `room` entered by `entry` whose story flag lets it lead on (`open`: every row,
+    // whatever its flag), as target keys. The survey walks these rather than `leads`: a door the explorer
+    // cannot follow to its exit call still has its row here. `gates`, when given: by result, when the row is
+    // the one its trigger takes (`exit_from_table`: the first open row): its own story flag clear ([0]; 0: no
+    // flag) and every flag of the earlier rows for that trigger ([1...]) set. A row behind an ungated one never is.
+    std::vector<int> exits(unsigned room, unsigned entry, bool open = false,
+                           std::vector<std::vector<unsigned>>* gates = nullptr) {
         std::vector<int> result;
         if (!load_overlay(room, entry)) return result;
         bool here = false;
+        std::vector<std::pair<unsigned, unsigned>> earlier; // route, flag of this room's rows so far
         for (unsigned at = table(2); const auto* row = row_at(at, 4); at += 4) {
             const unsigned value = Chamber::word(row);
             if (value < 0x1000) {
@@ -510,10 +514,33 @@ public:
                 if (!gate) break;
                 flag = Chamber::word(gate);
             }
-            if (here && (!flag || (age && flag == 0xffffffffu) || !read_flag(ram.data(), flag)))
+            const unsigned own = age && flag == 0xffffffffu ? 0 : flag, route = (value >> 20) & 255;
+            std::vector<unsigned> when{own};
+            bool shadowed = false;
+            for (const auto& [r, f] : here && gates ? earlier : decltype(earlier){})
+                if (r == route || r == 255) f ? when.push_back(f) : void(shadowed = true);
+            if (here && gates) earlier.emplace_back(route, own);
+            if (here && !(gates && shadowed) && (open || !own || !read_flag(ram.data(), flag))) {
                 result.push_back(int(((value & 0xfff) << 16) | ((value >> 12) & 255)));
+                if (gates) gates->push_back(std::move(when));
+            }
         }
         return result;
+    }
+    // The search events (type & 15 == 3, 12-byte rows) of `room` entered by `entry`: where Seal keeps its rewards.
+    template<class Visit>
+    bool search_events(unsigned room, unsigned entry, Visit visit) {
+        if (!load_overlay(room, entry)) return false;
+        for (unsigned at = table(4); const auto* event = row_at(at, 12); at += 12) {
+            if (Chamber::word(event) == 0xffffffffu) break;
+            if ((Chamber::word(event) & 15) == 3) visit(event);
+        }
+        return true;
+    }
+    // Section `index` (a header offset) of `room`'s sheet, unpacked up to `limit` bytes.
+    bool sheet_section(unsigned room, unsigned index, std::vector<std::uint8_t>& data, unsigned limit) const {
+        std::array<unsigned, 6> assets;
+        return sheet(room, assets) && section(assets[0], index, data, limit);
     }
     // Where the active doors of `room` entered by `entry` lead: its walk-on events (type&15 == 1)
     // and scripted doors through the exit list, as the field takes them.
@@ -819,6 +846,8 @@ public:
         std::vector<Doorway> doors;
         std::vector<int> steps;
         std::vector<bool> reached;
+        Chamber::Rect rect{}; // the chamber's bounds
+        std::vector<Point> lifts; // in: raw x/z spots (x < 0: none); out: raised by the ground's height there
     };
     // False when the room's floor or the start does not load.
     bool floor(unsigned room, unsigned entry, FloorWalks& walks) {
@@ -826,8 +855,11 @@ public:
         return draw(room, entry, preview, true, 0, {}, &walks);
     }
 
+    // `marks` (a picture only): in, raw x/z spots; out, their points on the picture, raised by the ground's height
+    // there as the field raises a reward on a ledge (x < 0: not on it).
     bool draw(unsigned room, unsigned entry, ChamberPreview& preview, bool routing = false, unsigned puzzle_route = 0,
-              std::span<const std::pair<unsigned, int>> observed = {}, FloorWalks* walks = nullptr) {
+              std::span<const std::pair<unsigned, int>> observed = {}, FloorWalks* walks = nullptr,
+              std::vector<Point>* marks = nullptr) {
         if (!load_overlay(room, entry)) return false;
         const auto scripted = loaded_scripts();
         std::array<unsigned, 6> assets;
@@ -922,6 +954,15 @@ public:
             const auto ice = sliding_tiles(chamber, grid, table(4)); // as the live walker slides
             retain_walkable(preview.doors, grid, plane, terrain, layout, start, rect, puzzle_route, observed, &ice);
             if (walks) walked = walk_from(*walks, preview.doors, grid, plane, terrain, layout, start, rect, &ice);
+            for (auto& spot : walks ? std::span<Point>(walks->lifts) : std::span<Point>{})
+                if (spot.x >= 0 && spot.y >= 0 && spot.x < 2048 && spot.y < 2048)
+                    spot.y -= ground_level(grid, plane, terrain, layout, spot.x, spot.y);
+        }
+        for (auto& spot : marks && !walks ? std::span<Point>(*marks) : std::span<Point>{}) {
+            const bool on_sheet = spot.x >= 0 && spot.y >= 0 && spot.x < 2048 && spot.y < 2048;
+            const int lift = on_sheet ? ground_level(grid, age ? heights.data() : nullptr, ram.data() + 0x2c000,
+                                                     age ? DoorGrid::SeparateHeight : DoorGrid::PackedHeight, spot.x, spot.y) : 0;
+            spot = on_sheet ? chamber.chart_point({spot.x, spot.y - lift}, preview.image) : Point{};
         }
         // The party's resident grid was rotated in this copy: put it back for the next draw.
         if (resident && ground) std::rotate(grid, grid + 4 * (cells - ground), grid + 4 * cells);
@@ -935,6 +976,7 @@ public:
         std::vector<int> parents;
         const auto reached = walk_floor(grid, heights, terrain, layout, start, rect, &parents, &blocked, sliding);
         walks.doors = doors;
+        walks.rect = rect;
         walks.steps.clear();
         for (const auto& door : doors)
             walks.steps.push_back(door_steps(grid, heights, terrain, layout, door.first_cell, reached, parents).second);

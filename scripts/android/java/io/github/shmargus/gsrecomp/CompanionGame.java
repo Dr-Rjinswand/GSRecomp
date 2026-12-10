@@ -13,18 +13,18 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 // The game's companion: the panels' last snapshots and the selection, kept across attachments, and the Map's
-// pad browsing. Native calls it through GameActivity.companionGame() (android_companion.cpp companion_call);
+// pad focus. Native calls it through GameActivity.companionGame() (android_companion.cpp companion_call);
 // GameActivity hands it the companion's lifecycle and its input first.
 final class CompanionGame {
     private final GameActivity activity;
-    // The game's own dispatch, past GameActivity's: what Map browsing passes or centres reaches SDL directly.
+    // The game's own dispatch, past GameActivity's: what the Map's pad focus passes or centres reaches SDL directly.
     private final Predicate<KeyEvent> gameKey;
     private final Predicate<MotionEvent> gameMotion;
 
     private CompanionSkin menuSkin;
     private CompanionMapPanel.Snapshot map = CompanionMapPanel.Snapshot.NONE;
     private final SparseBooleanArray heldMapKeys = new SparseBooleanArray();
-    // D-pad keys the game holds down (last key-down passed to SDL), released when Map browsing takes the pad.
+    // D-pad keys the game holds down (last key-down passed to SDL), released when the Map takes the pad.
     private final SparseArray<KeyEvent> gameDpadDown = new SparseArray<>();
     private final CompanionMapPanel.Viewport mapViewport = new CompanionMapPanel.Viewport();
     private CompanionBattlePanel.State battlePanel = CompanionBattlePanel.State.CLOSED;
@@ -87,19 +87,24 @@ final class CompanionGame {
         });
     }
 
-    // One Map snapshot from native android_set_map_panel. Art and chamber pictures come only when they change.
+    // One Map snapshot from native android_set_map_panel. Art and the Exits and Treasure cards' pictures come only when they
+    // change; `status` packs the answer, route state, open sheet and free pad keys (CompanionMapPanel.Snapshot).
     public void setMapPanel(String name, int location, int snapshot, int x, int y, int facing, int width, int height,
                             short[] pixels, int[] pins, int[] tags, String[] labels, String caption, String step, int bearing, int[] actions,
-                            String[] actionLabels, String[] chambers, int[] destinations, short[] pictures, int[] walk, int stop) {
+                            String[] actionLabels, String[] chambers, int[] rows, int[] cardPictures, short[] pictures, int[] walk,
+                            int stop, int[] status, String answerText, String sheetTitle, String sheetNote) {
         activity.runOnUiThread(() -> {
             CompanionView.mapSnapshot = snapshot;
             // The terrain can be cropped or repainted as the camera moves within a room.
             if (width > 0) mapViewport.enter(location);
             Bitmap chart = width == 0 ? null : pixels == null ? map.art
                     : Bitmap.createBitmap(CompanionSkin.colors(pixels), width, height, Bitmap.Config.ARGB_8888);
+            int sheet = status[CompanionMapPanel.Snapshot.SHEET];
             map = new CompanionMapPanel.Snapshot(name, location, chart, x, y, facing, pins, tags, labels, caption, step, bearing,
-                    actions, actionLabels, chambers, destinations,
-                    pictures == null && CompanionMapPanel.isPicker(actions) ? map.pictures : pictures, walk, stop);
+                    actions, actionLabels, chambers, rows, cardPictures,
+                    pictures == null && (sheet == CompanionMapPanel.Snapshot.EXITS
+                            || sheet == CompanionMapPanel.Snapshot.TREASURE) ? map.pictures : pictures, walk, stop,
+                    status, answerText, sheetTitle, sheetNote);
             companion(view -> view.map(map));
         });
     }
@@ -187,7 +192,17 @@ final class CompanionGame {
                 && selection.settings() != CompanionSettingsPanel.Page.Root;
     }
 
+    // A Map overlay (a sheet or Look) is open on the companion: Back closes its top level (design §4). Set by the
+    // Map panel on the UI thread, read by the game pump's Back (android_companion_back).
+    static volatile boolean mapOverlayOpen;
+
+    // The companion's Back for the game pump's Back key: a Map overlay's, else a Settings page's; false to let
+    // the game have it.
     public boolean backFromCompanionSettings() {
+        if (mapOverlayOpen && activity.hasCompanion()) {
+            activity.runOnUiThread(() -> companion(CompanionView::mapBack));
+            return true;
+        }
         if (!companionHasBack()) return false;
         activity.runOnUiThread(() -> {
             if (companionHasBack()) selection.select(selection.settings().parent());
@@ -240,20 +255,21 @@ final class CompanionGame {
     }
 
     CompanionView createContent(Context context) {
-        CompanionView view = new CompanionView(context, mapViewport, selection, activity::chooseCompanionScreen);
+        CompanionView view = new CompanionView(context, mapViewport, selection, activity::chooseCompanionScreen,
+                this::releaseGameDirections);
         restore(view);
         return view;
     }
 
     // The game pump says when the quit prompt or the Settings menu owns input.
-    // Map pad browsing ends and every key and motion reaches the game.
+    // The Map's overlays close, its pad focus ends and every key and motion reaches the game.
     private boolean hostOwnsInput;
 
     public void setHostOwnsInput(boolean owned) {
         activity.runOnUiThread(() -> {
             hostOwnsInput = owned;
             CompanionTouch.hostOwnsInput(owned);
-            if (owned) companion(CompanionView::endMapBrowsing);
+            companion(view -> view.hostInput(owned));
         });
     }
 
@@ -262,34 +278,38 @@ final class CompanionGame {
         gameDpadDown.clear();
     }
 
-    // A controller key, before the game: true when Map browsing took it.
+    // The Map takes the pad (one of its overlays opened, by a key or a touch): a walk held then stops now, not at
+    // the next motion event or key-up; the held D-pad keys' repeats and real key-up are consumed. Buttons the game
+    // holds (A, B, L, R) stay held for it until their real key-up, which reaches it (design §5).
+    private void releaseGameDirections() {
+        for (int i = 0; i < lastMotion.size(); i++) { // every controller's stick
+            MotionEvent centred = centred(lastMotion.valueAt(i));
+            gameMotion.test(centred);
+            centred.recycle();
+        }
+        for (int i = 0; i < gameDpadDown.size(); i++) {
+            gameKey.test(KeyEvent.changeAction(gameDpadDown.valueAt(i), KeyEvent.ACTION_UP));
+            heldMapKeys.put(gameDpadDown.keyAt(i), true);
+        }
+        gameDpadDown.clear();
+    }
+
+    // A controller key, before the game: true when the Map took it. A key the Map took keeps its repeats (a held
+    // D-pad moves on while the Map has the pad) and its key-up, even after the Map gives the pad back.
     boolean dispatchKey(KeyEvent event) {
         if (!event.isFromSource(InputDevice.SOURCE_GAMEPAD) && !event.isFromSource(InputDevice.SOURCE_DPAD)
                 && !event.isFromSource(InputDevice.SOURCE_JOYSTICK))
             return false;
         int key = event.getKeyCode(), slot = keySlot(event);
+        CompanionView view = activity.companionContent();
         if (heldMapKeys.get(slot)) {
             if (event.getAction() == KeyEvent.ACTION_UP) heldMapKeys.delete(slot);
+            else if (event.getRepeatCount() > 0 && !hostOwnsInput && view != null) view.mapRepeat(key);
             return true;
         }
-        CompanionView view = activity.companionContent();
         if (!hostOwnsInput && view != null && event.getAction() == KeyEvent.ACTION_DOWN
                 && event.getRepeatCount() == 0 && view.mapKey(key)) {
             heldMapKeys.put(slot, true);
-            // Browsing takes the stick and D-pad: a walk held through R3 stops now, not at the next
-            // motion event or key-up; the held D-pad key's repeats and real key-up are consumed.
-            if (view.mapBrowsing()) {
-                for (int i = 0; i < lastMotion.size(); i++) { // every controller's stick
-                    MotionEvent centred = centred(lastMotion.valueAt(i));
-                    gameMotion.test(centred);
-                    centred.recycle();
-                }
-                for (int i = 0; i < gameDpadDown.size(); i++) {
-                    gameKey.test(KeyEvent.changeAction(gameDpadDown.valueAt(i), KeyEvent.ACTION_UP));
-                    heldMapKeys.put(gameDpadDown.keyAt(i), true);
-                }
-                gameDpadDown.clear();
-            }
             return true;
         }
         if (isDpadKey(key)) {
@@ -299,18 +319,18 @@ final class CompanionGame {
         return false;
     }
 
-    // A controller motion, before the game: true when Map browsing took it. Sticks are tracked while no
-    // companion is attached too: a walk held through an attach is still centred when browsing starts.
+    // A controller motion, before the game: true when the Map has the pad. Sticks are tracked while no
+    // companion is attached too: a walk held through an attach is still centred when the Map takes the pad.
     boolean dispatchMotion(MotionEvent event) {
         if (!event.isFromSource(InputDevice.SOURCE_JOYSTICK)) return false;
         MotionEvent last = lastMotion.get(event.getDeviceId());
         if (last != null) last.recycle();
-        // Each controller's stick state, for centring it when browsing starts.
+        // Each controller's stick state, for centring it when the Map takes the pad.
         lastMotion.put(event.getDeviceId(), MotionEvent.obtain(event));
         CompanionView view = activity.companionContent();
         if (view == null || hostOwnsInput || !view.mapMotion(event)) return false;
-        // Map browsing owns the stick and D-pad: the game sees them centred, which also releases
-        // a walk SDL received before R3. Other axes pass as they are.
+        // The Map owns the sticks and D-pad: the game sees them centred, which also releases a walk SDL
+        // received before the Map took the pad. Other axes pass as they are.
         MotionEvent centred = centred(event);
         gameMotion.test(centred);
         centred.recycle();
@@ -341,7 +361,9 @@ final class CompanionGame {
         MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
         event.getPointerProperties(0, properties[0]);
         event.getPointerCoords(0, coords[0]);
-        for (int axis : new int[]{MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y})
+        // The right stick too: the Map pans with it (design §5).
+        for (int axis : new int[]{MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y,
+                MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ})
             coords[0].setAxisValue(axis, 0);
         return MotionEvent.obtain(event.getDownTime(), event.getEventTime(), event.getAction(), 1, properties, coords,
                 event.getMetaState(), event.getButtonState(), event.getXPrecision(), event.getYPrecision(),

@@ -55,6 +55,7 @@ void tla_companion_sample(gba::GbaBus& bus) {
 
 void tla_companion_frame() {
     install_party();
+    gsr::companion_map::play_sounds(TLA_ROM(0x081C0010u)); // tla_custom_battle.cpp sound_pc
     gsr::companion_battle::frame(gsr::companion_battle_list::Layout::Age,
         TLA_ROM(0x0804A32Eu), TLA_ROM(0x0804C354u), 0x03001150u, [] {
             gsr::companion_town_panel::frame(true, TLA_ROM(0x0810A898u));

@@ -157,6 +157,38 @@ inline void chest_actors(gba::GbaBus& bus, unsigned field, unsigned room, std::v
         if (here) return;
     }
 }
+// The rewards of `room` before it loads: the reward table's rows for the room under every story gate, each
+// at the spot its +2 key holds in the room sheet's list (section 0x3c from byte 8: 5-byte key, x, z records,
+// which 0802A780 unpacks to 0x0202E000 and 080CA9CC reads from 0x0202E008; T2, C0097). A key the list lacks
+// gives no spot.
+inline void treasure_sites(const gba::GbaBus& bus, ChamberReader& reader, unsigned room, std::vector<TreasureSite>& out) {
+    const auto* rom = bus.rom_ptr();
+    const auto bytes = bus.rom_size();
+    std::size_t at = treasure_tracker::game->reward_table;
+    if (!rom || !at) return;
+    std::vector<std::uint8_t> list;
+    bool read = false;
+    while (at + 4 <= bytes) {
+        const unsigned header = Chamber::half(rom + at);
+        if (!(header & 0x4000)) return;
+        const bool here = (header & 0x3FFF) == room;
+        at += 4;
+        for (; at + 8 <= bytes; at += 8) {
+            const unsigned kind = Chamber::half(rom + at);
+            if (!kind || (kind & 0x4000)) break;
+            if (!here) continue;
+            if (!std::exchange(read, true)) reader.sheet_section(room, 0x3c, list, 0x2000);
+            TreasureSite site{unsigned(Chamber::half(rom + at + 4)), room};
+            const unsigned key = Chamber::half(rom + at + 2) & 0xff;
+            for (std::size_t r = 8; r + 5 <= list.size() && list[r] != 0xff && r < 8 + 5 * 256; r += 5)
+                if (list[r] == key) {
+                    site.spot = {int(Chamber::half(&list[r + 1])), int(Chamber::half(&list[r + 3]))};
+                    break;
+                }
+            out.push_back(site);
+        }
+    }
+}
 inline const Game& profile() {
     // The town service module's shop table and slots, the field event slot and flag getter (facts F8;
     // ROM addresses mapped per revision). ChamberReader finds the module's exports and exit routine
@@ -180,7 +212,7 @@ inline const Game& profile() {
     static const Game game{tla_flat_map::kWidth, tla_flat_map::kHeight,
         0x0300006Cu, 0x18A, 0x02000454u,
         tla_rom::version() == tla_rom::Version::English ? 0xE58u : 0x1025u,
-        0x8682, project, load, chest_actors, TLA_ROM(0x08680000u), DoorGrid::SeparateHeight, services, entrances,
+        0x8682, project, load, chest_actors, treasure_sites, TLA_ROM(0x08680000u), DoorGrid::SeparateHeight, services, entrances,
         // No authored gate: Daila's own scripted world icon (world_connections) is its place.
         {}, -1, []() -> gbarecomp::WorldMapSource& { static WorldMapSource source; source.keep_events(); return source; },
         {0x197, changes}, 0x03000014u, 0x80, TLA_ROM(0x080F1140u), puzzles, tla_window_open, // actor list: field step 08027502

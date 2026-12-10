@@ -20,79 +20,65 @@ inline std::string label(int number, bool contents) {
 
 struct Row {
     treasure_tracker::Entry entry;
-    int key, ordinal;
-    int picture = -1, distance = 0, junction = 0;
-    bool operator==(const Row&) const = default;
+    int key;
+    unsigned place;
+    std::string reason;
 };
 
-// The Journal's Treasure page (companion_journal.h publishes it with the Djinn page).
-inline void page(CompanionJournal& out, bool located, int location,
-                 std::span<const companion_map::RouteDestination> destinations,
-                 const companion_map::RouteDestination& selected, bool chests) {
+// The Journal's Treasure page (companion_journal.h publishes it with the Djinn page): the party's place first,
+// then every other place under its name. A row with a route from here (`routes`, by treasure index; the
+// router's `start_treasure` takes its key) has Map; one with none says why. `chosen`: the treasure goal (0: none).
+inline void page(CompanionJournal& out, bool located, int location, std::span<const companion_map::TreasureRoute> routes,
+                 int chosen, bool chests) {
     namespace tt = treasure_tracker;
     const auto& game = *tt::game;
     const int place = located ? tt::current_place.load(std::memory_order_relaxed) : -1;
     const bool contents = gbarecomp::game_option_get(tt::kContentsKey, 0) != 0;
 
     std::vector<Row> rows;
-    if (place >= 0) {
-        for (std::size_t i = 0; i < tt::all.size(); ++i) {
-            const auto& t = tt::all[i];
-            if (t.place != unsigned(place) || !tt::listed(t, chests)) continue;
-            const int number = int(i + 1);
-            Row row{tt::entry(i, contents), -key(number), number == selected.number ? selected.ordinal : 0};
-            for (const auto& dest : destinations) {
-                if (dest.number != number || row.entry.taken) continue;
-                row.key = key(number);
-                row.ordinal = dest.ordinal;
-                row.picture = dest.picture;
-                row.distance = dest.distance;
-                row.junction = dest.junction;
-                break;
-            }
-            rows.push_back(row);
+    for (std::size_t i = 0; i < tt::all.size(); ++i) {
+        const auto& t = tt::all[i];
+        if (!tt::listed(t, chests)) continue;
+        const int number = int(i + 1);
+        Row row{tt::entry(i, contents), -key(number), t.place, {}};
+        if (!row.entry.taken && i < routes.size()) {
+            if (routes[i].via) row.key = key(number);
+            else row.reason = routes[i].reason;
         }
+        rows.push_back(std::move(row));
     }
     const std::string name = place >= 0 ? tracker_text::name(game.places[place])
                                         : gbarecomp::ui_text("No tracked treasure here");
-    // Pin the chosen entry (and its chamber) first. Keep other mapped
-    // chests in pin order, then the passive entries in stock tracker order.
-    const int chosen = selected.number ? key(selected.number) : 0;
-    int chosen_room = -1;
-    std::set<int> rooms;
-    for (const auto& row : rows) {
-        if (row.picture >= 0) rooms.insert(row.picture);
-        if (row.key == chosen) chosen_room = row.picture;
-    }
+    // The party's place first with the chosen entry first in its place, then the other places in tracker
+    // order (gifts with their place's treasures), rows in stock tracker order.
+    const int picked = chosen ? key(chosen) : 0;
     auto order = [&](const Row& row) {
-        const bool picked = std::abs(row.key) == chosen;
-        return std::tuple{row.key < 0 && !picked, row.picture == chosen_room ? -1 : row.picture, !picked, row.ordinal};
+        return std::tuple{row.place != unsigned(place), row.place, std::abs(row.key) != picked};
     };
-    auto ordered = rows;
-    std::stable_sort(ordered.begin(), ordered.end(), [&](const Row& a, const Row& b) { return order(a) < order(b); });
+    std::stable_sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) { return order(a) < order(b); });
     auto& labels = out.rows;
     auto& keys = out.keys;
     labels.clear();
     keys.clear();
-    int done = 0, previous_room = -1;
-    for (const auto& row : ordered) {
-        if (rooms.size() > 1 && row.picture >= 0 && row.picture != previous_room) {
-            std::string heading;
-            if (row.junction) heading = tracker_text::format("%s %d, ", gbarecomp::ui_text("Junction"), row.junction);
-            labels.push_back(heading + tracker_text::format("%s %d", gbarecomp::ui_text("Doorways left"), row.distance));
+    int done = 0, here = 0;
+    unsigned heading = ~0u;
+    for (const auto& row : rows) {
+        if (row.place != unsigned(place) && row.place != heading) {
+            labels.push_back(row.place < game.places.size() ? tracker_text::name(game.places[row.place]) : "");
             keys.push_back(0);
-            previous_room = row.picture;
+            heading = row.place;
         }
         std::string label = row.entry.taken ? "✓ " : "";
-        if (row.ordinal) label += std::to_string(row.ordinal) + ". ";
-        labels.push_back(label + tt::entry_description(game, row.entry, contents));
+        label += tt::entry_description(game, row.entry, contents);
+        if (!row.reason.empty()) label += "\n" + row.reason;
+        labels.push_back(std::move(label));
         keys.push_back(row.key);
-        if (row.entry.taken) ++done;
+        if (row.place == unsigned(place)) ++here, done += row.entry.taken;
     }
-    out.progress = place >= 0 ? tracker_text::format("%s  %d/%zu",
-        gbarecomp::ui_text(chests ? "Chests" : "Treasures"), done, rows.size()) : "";
+    out.progress = place >= 0 ? tracker_text::format("%s  %d/%d",
+        gbarecomp::ui_text(chests ? "Chests" : "Treasures"), done, here) : "";
     out.location = location;
     out.area = name;
-    out.selected = chosen;
+    out.selected = picked;
 }
 } // namespace gsr::companion_treasure

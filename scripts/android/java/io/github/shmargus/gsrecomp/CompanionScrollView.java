@@ -246,7 +246,10 @@ class CompanionScrollView extends ScrollView {
         if (settling) {
             settling = false;
             removeCallbacks(settler);
-            smoothScrollBy(0, 0); // stops the snap's animation
+            // Stops the snap's animation: the second call, inside ScrollView's animation gap, aborts the scroller.
+            // One alone, past the gap, starts a still animation that pulls the reveal's jump back (T5.c8).
+            smoothScrollBy(0, 0);
+            smoothScrollBy(0, 0);
         }
         int y = getScrollY(), view = viewport(), to = y;
         if (bottom > y + view && top > y) {

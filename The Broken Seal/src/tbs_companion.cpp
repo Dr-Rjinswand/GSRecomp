@@ -3,6 +3,7 @@
 #include "tbs_companion.h"
 #include "companion_map_tbs.h"
 #include "rom_version.h"
+#include "settings_page.h"
 #include "../../shared_game/companion_battle.h"
 #include "../../shared_game/companion_battle_panel.h"
 #include "../../shared_game/companion_party.h"
@@ -53,6 +54,7 @@ void tbs_companion_sample(gba::GbaBus& bus) {
 
 void tbs_companion_frame() {
     install_party();
+    gsr::companion_map::play_sounds(gsr::settings_page::kSoundPc);
     gsr::companion_battle::frame(gsr::companion_battle_list::Layout::Seal,
         GS_ROM(0x08025B2Au), GS_ROM(0x0802773Au), gs::ram(0x03001AE8u), [] {
             gsr::companion_town_panel::frame(false, GS_ROM(0x080B27B0u));

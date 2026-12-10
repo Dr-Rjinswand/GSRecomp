@@ -93,6 +93,8 @@ final class CompanionView extends LinearLayout {
     private final CompanionKit.Tabs tabs;
     private final Selection selection;
     private final IntConsumer chooseScreen;
+    // CompanionGame's release of the directions the game holds, run as the Map takes the pad.
+    private final Runnable mapFocus;
     private CompanionSkin skin;
     private final CompanionMapPanel.Viewport viewport;
     private CompanionPartyPanel partyPanel;
@@ -104,8 +106,10 @@ final class CompanionView extends LinearLayout {
     // The shop's panel, offered on the other panels' captions only while a visit is open.
     private CompanionTownPanel townPanel;
 
-    CompanionView(Context context, CompanionMapPanel.Viewport viewport, Selection selection, IntConsumer chooseScreen) {
+    CompanionView(Context context, CompanionMapPanel.Viewport viewport, Selection selection, IntConsumer chooseScreen,
+                  Runnable mapFocus) {
         super(context);
+        this.mapFocus = mapFocus;
         this.viewport = viewport;
         this.selection = selection;
         tabs = new CompanionKit.Tabs(this::pick);
@@ -122,6 +126,11 @@ final class CompanionView extends LinearLayout {
         Context c = getContext();
         setBackground(skin.frame(c, false));
         mapPanel = new CompanionMapPanel(c, skin, viewport, tabs);
+        mapPanel.focusStarted = mapFocus;
+        mapPanel.toJournal = () -> { // the World Map's "Treasure in other places" row
+            selection.select(CompanionJournalPanel.Page.Treasure);
+            selection.select(Tab.Journal);
+        };
         addView(mapPanel, -1, -1);
         battle = new CompanionBattlePanel(c, skin, () -> selection.select(selection.lastPage()));
         addView(battle, -1, -1);
@@ -155,8 +164,9 @@ final class CompanionView extends LinearLayout {
     private void tab() {
         if (skin == null) return;
         Tab selected = selection.tab();
-        if (selected != Tab.Map || inBattle) mapPanel.clearSelection();
-        mapPanel.setVisibility(selected == Tab.Map && !inBattle ? VISIBLE : GONE);
+        boolean map = selected == Tab.Map && !inBattle, was = mapPanel.getVisibility() == VISIBLE;
+        mapPanel.setVisibility(map ? VISIBLE : GONE);
+        if (map != was || !map) mapPanel.shown(map); // leaving closes its overlays; returning shows Live
         // Every panel takes the whole pane, with its own way to the other tabs.
         battle.setVisibility(selected == Tab.Map && inBattle ? VISIBLE : GONE);
         partyPanel.setVisibility(selected == Tab.Party ? VISIBLE : GONE);
@@ -191,10 +201,19 @@ final class CompanionView extends LinearLayout {
         if (partyPanel != null) partyPanel.show(state);
     }
 
-    // The quit prompt or the Settings menu took the controller.
-    void endMapBrowsing() {
-        if (mapPanel != null) mapPanel.clearSelection();
-        if (partyPanel != null) partyPanel.disarm();
+    // The Map's menu sounds (android_companion.h CompanionSound), played by the game at its next frame.
+    static final int SOUND_MOVE = 0, SOUND_SELECT = 1, SOUND_BACK = 2;
+    static native void sound(int kind);
+
+    // Controller or Android Back while a Map overlay is open (CompanionGame.mapOverlayOpen): close its top level.
+    void mapBack() {
+        if (mapPanel != null) mapPanel.closeOverlay();
+    }
+
+    // The quit prompt or the Settings menu took the controller (`owned`), or gave it back.
+    void hostInput(boolean owned) {
+        if (mapPanel != null) mapPanel.hostInput(owned);
+        if (owned && partyPanel != null) partyPanel.disarm();
     }
 
     void battlePanel(CompanionBattlePanel.State state) {
@@ -240,12 +259,22 @@ final class CompanionView extends LinearLayout {
         if (settings != null) settings.show(volume, mute, maxVolume);
     }
 
+    // A controller key's first press: the Map's while it has the pad, or its entry key (Y, else R3), which from
+    // Party, Journal or Town first turns to the Map (design §5); never in battle or from Settings.
     boolean mapKey(int key) {
-        return mapPanel != null && mapPanel.isShown() && mapPanel.controllerKey(key);
+        if (mapPanel == null) return false;
+        if (mapPanel.isShown()) return mapPanel.controllerKey(key);
+        Tab tab = selection.tab();
+        if (inBattle || tab != Tab.Party && tab != Tab.Journal && tab != Tab.Town || !mapPanel.entryKey(key)
+                || CompanionTouch.hostOwnsInput())
+            return false;
+        selection.select(Tab.Map);
+        return mapPanel.isShown() && mapPanel.controllerKey(key);
     }
 
-    boolean mapBrowsing() {
-        return mapPanel != null && mapPanel.isShown() && mapPanel.browsing();
+    // A held Map key's repeat.
+    void mapRepeat(int key) {
+        if (mapPanel != null && mapPanel.isShown()) mapPanel.controllerRepeat(key);
     }
 
     boolean mapMotion(MotionEvent event) {
